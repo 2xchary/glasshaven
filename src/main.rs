@@ -651,6 +651,10 @@ impl App {
                 }
                 return None;
             }
+            // A screenshot overlay is up for a moment: keep the island where it is.
+            if apps::is_screenshot_overlay(fg) {
+                return None;
+            }
             let mut buf = [0u16; 64];
             let n = GetClassNameW(fg, &mut buf) as usize;
             let class = String::from_utf16_lossy(&buf[..n]);
@@ -1813,6 +1817,10 @@ fn game_in_front(fg: HWND) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+            return false;
+        }
+        // Taking a screenshot is not a game: the dock stays put.
+        if apps::is_screenshot_overlay(fg) {
             return false;
         }
         if fullscreen_monitor(fg).is_some() {

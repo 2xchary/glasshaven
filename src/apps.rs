@@ -96,6 +96,18 @@ fn is_app_window(hwnd: HWND) -> bool {
     }
 }
 
+/// The see-through full-screen layer a screenshot tool puts up while you pick a
+/// window or area (Win+Shift+S, Print Screen). It fills the screen like a game but
+/// lasts only a moment, so Glasshaven should not react to it.
+pub fn is_screenshot_overlay(hwnd: HWND) -> bool {
+    let (exe, _) = exe_of(hwnd);
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "snippingtool.exe" | "screenclippinghost.exe" | "screensketch.exe" | "sharex.exe" | "greenshot.exe" | "lightshot.exe" | "flameshot.exe"
+    )
+}
+
 fn exe_of(hwnd: HWND) -> (String, u32) {
     unsafe {
         let mut pid = 0u32;
