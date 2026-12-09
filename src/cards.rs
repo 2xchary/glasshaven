@@ -72,6 +72,12 @@ pub enum Action {
     /// Calendar card: read a feed link from the clipboard and connect it.
     PasteCalendar(Source),
     RemoveCalendar(usize),
+    /// GitHub card: start signing in with a code.
+    GitHubConnect,
+    /// GitHub card: copy the code again and reopen github.com/login/device.
+    GitHubOpenCode,
+    GitHubCancel,
+    GitHubDisconnect,
 }
 
 /// What the bottom of the Calendar card shows.
@@ -101,6 +107,7 @@ pub struct HomeData {
     pub cal_view: CalView,
     /// A short message on the Calendar card ("That isn't a calendar link", ...).
     pub cal_note: String,
+    pub github: crate::github::GitHub,
     /// The playing song's cover (by file) and its main color, loaded once per cover.
     music_art: Option<(String, Option<IWICBitmap>, (u8, u8, u8))>,
 }
@@ -125,6 +132,7 @@ impl HomeData {
             cal_links: Vec::new(),
             cal_view: CalView::Upcoming,
             cal_note: String::new(),
+            github: crate::github::GitHub::Checking,
             music_art: None,
         }
     }
@@ -201,10 +209,7 @@ pub fn draw(kind: CardKind, p: &mut Painter, (w, h): (f32, f32), d: &mut HomeDat
         CardKind::System => system(p, w, h, d),
         CardKind::Games => games(p, w, h, d),
         CardKind::NowPlaying => now_playing(p, w, h, d),
-        CardKind::GitHub => {
-            let y = header(p, w, "GitHub", "Not connected yet");
-            p.text("Pull requests, checks and reviews will show here.", rect(PAD_X, y + 8.0, w - 2.0 * PAD_X, 18.0), 12.0, 400, -1, white(0.75));
-        }
+        CardKind::GitHub => github(p, w, h, d),
     }
 }
 
@@ -861,26 +866,41 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
 
     // From the bottom up: battery bar, then a row of tiles, then the rings fill the rest.
     let battery_h = if d.battery.is_some() { 30.0 + 14.0 } else { 0.0 };
-    let tiles_h = 50.0;
-    let tiles_y = h - PAD_Y - battery_h - tiles_h;
-    let ring_area = tiles_y - 14.0 - y0;
-
     let cell = inner / gauges.len() as f32;
     // The ring's stroke sticks out past its radius, so leave room for half of it above and below.
     let edge = 4.0;
-    let below = edge + 6.0 + 16.0 + 2.0 + 14.0; // stroke, gap, name, gap, detail line
-    let radius = (cell / 2.0 - 12.0).min((ring_area - edge - below) / 2.0).min(40.0).max(18.0);
+    // When the card is short, give things up so nothing ever overlaps: first the
+    // small line under each ring, then the row of tiles.
+    const TILES_H: f32 = 46.0;
+    const MIN_R: f32 = 22.0;
+    let fit = |tiles: bool, details: bool| {
+        let tiles_y = h - PAD_Y - battery_h - if tiles { TILES_H } else { 0.0 };
+        let ring_area = tiles_y - if tiles { 12.0 } else { 0.0 } - y0;
+        let below = edge + 6.0 + 16.0 + if details { 2.0 + 14.0 } else { 0.0 };
+        let radius = (cell / 2.0 - 12.0).min((ring_area - edge - below) / 2.0).min(40.0);
+        (tiles, details, tiles_y, ring_area, below, radius)
+    };
+    let (show_tiles, show_details, tiles_y, ring_area, below, radius) = [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .map(|(t, dl)| fit(t, dl))
+        .find(|l| l.5 >= MIN_R)
+        .unwrap_or_else(|| fit(false, false));
+    let radius = radius.max(12.0);
+    let tiles_h = TILES_H;
     let block = edge + radius * 2.0 + below;
     let cy = y0 + ((ring_area - block) / 2.0).max(0.0) + edge + radius;
     let gb = |tenths: u16| format!("{}.{}", tenths / 10, tenths % 10);
     for (i, (label, pct, color)) in gauges.iter().enumerate() {
         let cx = PAD_X + cell * (i as f32 + 0.5);
-        let stroke = (radius * 0.17).clamp(6.0, 8.0);
+        let stroke = (radius * 0.17).clamp(4.0, 8.0);
         p.arc(cx, cy, radius, 1.0, white(0.15), stroke);
         p.arc(cx, cy, radius, *pct as f32 / 100.0, c(*color, 1.0), stroke);
-        let big = (radius * 0.42).clamp(12.0, 18.0);
+        let big = (radius * 0.42).clamp(9.0, 18.0);
         p.text(&format!("{pct}%"), rect(cx - radius, cy - big * 0.8, radius * 2.0, big * 1.6), big, 600, 0, white(1.0));
         p.text(label, rect(cx - cell / 2.0, cy + radius + edge + 6.0, cell, 16.0), 12.0, 600, 0, white(0.92));
+        if !show_details {
+            continue;
+        }
         let detail = match *label {
             "CPU" if s.cores > 0 => format!("{} cores", s.cores),
             "RAM" if s.ram_total > 0 => format!("{} / {} GB", gb(s.ram_used), gb(s.ram_total)),
@@ -916,11 +936,11 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let tiles = [("Uptime", uptime), ("Started", started), ("Processes", s.processes.to_string())];
     let gap = 8.0;
     let tw = (inner - gap * 2.0) / 3.0;
-    for (i, (name, value)) in tiles.iter().enumerate() {
+    for (i, (name, value)) in tiles.iter().enumerate().filter(|_| show_tiles) {
         let r = rect(PAD_X + i as f32 * (tw + gap), tiles_y, tw, tiles_h);
         p.fill(r, 10.0, white(0.08));
-        p.text(name, rect(r.left + 10.0, tiles_y + 7.0, tw - 20.0, 14.0), 10.5, 400, -1, white(0.65));
-        p.text(value, rect(r.left + 10.0, tiles_y + 22.0, tw - 20.0, 20.0), 13.5, 600, -1, white(1.0));
+        p.text(name, rect(r.left + 10.0, tiles_y + 6.0, tw - 20.0, 14.0), 10.5, 400, -1, white(0.65));
+        p.text(value, rect(r.left + 10.0, tiles_y + 21.0, tw - 20.0, 20.0), 13.5, 600, -1, white(1.0));
     }
 
     if let Some((pct, charging)) = d.battery {
@@ -940,6 +960,128 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
         let bar = rect(PAD_X, by + 22.0, inner, 8.0);
         p.fill(bar, 4.0, white(0.15));
         p.fill(rect(bar.left, bar.top, (inner * pct as f32 / 100.0).max(8.0), 8.0), 4.0, c(color, 1.0));
+    }
+}
+
+fn github(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    use crate::github::{Checks, GitHub, Review};
+    const RED: (u8, u8, u8) = (255, 120, 120);
+    let inner = w - 2.0 * PAD_X;
+    let bottom = h - PAD_Y;
+    let line = |p: &mut Painter, text: &str, y: f32, size: f32, weight: i32, color: D2D1_COLOR_F| {
+        p.text(text, rect(PAD_X, y, inner, size + 6.0), size, weight, -1, color);
+    };
+    match &d.github {
+        GitHub::Checking => {
+            let y = header(p, w, "GitHub", "");
+            line(p, "Looking for your GitHub sign-in…", y, 12.0, 400, white(0.75));
+        }
+        GitHub::Starting => {
+            let y = header(p, w, "GitHub", "");
+            line(p, "Getting a sign-in code…", y, 12.0, 400, white(0.75));
+        }
+        GitHub::SignedOut { note } => {
+            let mut y = header(p, w, "GitHub", "Not connected");
+            if !note.is_empty() {
+                line(p, note, y, 12.0, 500, c(ORANGE, 1.0));
+                y += 22.0;
+            }
+            if crate::github::CLIENT_ID.is_empty() {
+                // Sign-in with a code isn't set up: the GitHub CLI is the way in.
+                line(p, "Sign in to the GitHub CLI to connect:", y, 12.0, 400, white(0.8));
+                line(p, "gh auth login", y + 20.0, 12.5, 600, white(1.0));
+            } else {
+                line(p, "Your pull requests, checks and reviews.", y, 12.0, 400, white(0.8));
+                button(p, PAD_X, (y + 26.0).min(bottom - 28.0), 110.0, "Connect", Action::GitHubConnect);
+            }
+        }
+        GitHub::Code { user_code, .. } => {
+            let y = header(p, w, "GitHub", "Enter this code on GitHub");
+            line(p, user_code, y, 26.0, 700, white(1.0));
+            line(p, "Copied. The page is open in your browser.", y + 36.0, 11.0, 400, white(0.72));
+            let by = (y + 60.0).min(bottom - 28.0);
+            button(p, PAD_X, by, 100.0, "Open page", Action::GitHubOpenCode);
+            button(p, PAD_X + 108.0, by, 80.0, "Cancel", Action::GitHubCancel);
+        }
+        GitHub::Connected { via_cli, prs, note } => {
+            let who = prs.as_ref().map(|x| x.login.as_str()).filter(|l| !l.is_empty());
+            let sub = match (who, via_cli) {
+                (Some(l), true) => format!("@{l} · via GitHub CLI"),
+                (Some(l), false) => format!("@{l}"),
+                (None, true) => "via GitHub CLI".to_string(),
+                (None, false) => String::new(),
+            };
+            let mut y = header(p, w, "GitHub", &sub);
+            if !via_cli {
+                corner_link(p, w, PAD_Y, "Disconnect", Action::GitHubDisconnect);
+            } else if !crate::github::CLIENT_ID.is_empty() {
+                // Borrowing the GitHub CLI's sign-in: Glasshaven can have its own instead.
+                corner_link(p, w, PAD_Y, "Sign in", Action::GitHubConnect);
+            }
+            if !note.is_empty() {
+                line(p, note, y, 11.0, 500, c(ORANGE, 1.0));
+                y += 20.0;
+            }
+            let Some(prs) = prs else {
+                line(p, "Getting your pull requests…", y, 12.0, 400, white(0.75));
+                return;
+            };
+            // Waiting on you first, then your own.
+            let rows: Vec<(&crate::github::Pr, bool)> =
+                prs.to_review.iter().map(|r| (r, true)).chain(prs.mine.iter().map(|r| (r, false))).collect();
+            if rows.is_empty() {
+                line(p, "No open pull requests", y, 13.0, 500, white(1.0));
+                line(p, "Nothing is waiting on your review.", y + 20.0, 11.5, 400, white(0.72));
+                return;
+            }
+            let total = (prs.review_total + prs.mine_total).max(rows.len() as u64) as usize;
+            let row_h = 38.0;
+            let room = bottom - y;
+            let shown = if total as f32 * row_h <= room { total } else { ((room - 18.0) / row_h).floor().max(0.0) as usize };
+            let shown = shown.min(rows.len());
+            for (pr, review) in rows.iter().take(shown) {
+                let dot = if *review {
+                    c(BLUE, 1.0)
+                } else {
+                    match pr.checks {
+                        Checks::Passing => c(GREEN, 1.0),
+                        Checks::Failing => c(RED, 1.0),
+                        Checks::Running => c(ORANGE, 1.0),
+                        Checks::None => white(0.4),
+                    }
+                };
+                p.dot(PAD_X + 4.0, y + 9.0, 4.0, dot);
+                p.text(&pr.title, rect(PAD_X + 16.0, y, inner - 16.0, 18.0), 12.5, 500, -1, white(1.0));
+                let mut parts = vec![format!("{} #{}", pr.repo, pr.number)];
+                if *review {
+                    parts.push(if pr.author.is_empty() { "Review asked".into() } else { format!("Review for {}", pr.author) });
+                } else {
+                    if pr.draft {
+                        parts.push("Draft".into());
+                    }
+                    match pr.checks {
+                        Checks::Passing => parts.push("Checks pass".into()),
+                        Checks::Failing => parts.push("Checks fail".into()),
+                        Checks::Running => parts.push("Checks running".into()),
+                        Checks::None => {}
+                    }
+                    match pr.review {
+                        Review::Approved => parts.push("Approved".into()),
+                        Review::ChangesRequested => parts.push("Changes asked".into()),
+                        Review::Waiting => parts.push("Needs review".into()),
+                        Review::None => {}
+                    }
+                }
+                p.text(&parts.join(" · "), rect(PAD_X + 16.0, y + 17.0, inner - 16.0, 16.0), 11.0, 400, -1, white(0.72));
+                p.hit(rect(PAD_X - 6.0, y - 2.0, inner + 12.0, row_h - 2.0), Action::Open(pr.url.clone()));
+                y += row_h;
+            }
+            if total > shown {
+                let r = rect(PAD_X + 16.0, y, inner - 16.0, 16.0);
+                p.text(&format!("+{} more on GitHub", total - shown), r, 11.5, 500, -1, white(0.75));
+                p.hit(r, Action::Open("https://github.com/pulls".into()));
+            }
+        }
     }
 }
 

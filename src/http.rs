@@ -89,6 +89,85 @@ fn get_limited(host: &str, path: &str, max: usize) -> Option<String> {
     }
 }
 
+/// Any HTTPS request to https://{host}{path}, with extra headers ("Name: value"
+/// lines) and an optional body. Returns the status code and the body as text.
+/// Nothing here is logged: headers can carry a sign-in token.
+pub fn request(method: &str, host: &str, path: &str, headers: &[&str], body: Option<&[u8]>, max: usize) -> Option<(u32, String)> {
+    use windows::Win32::Networking::WinHttp::{WinHttpQueryHeaders, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE};
+    unsafe {
+        let session = WinHttpOpen(w!("Glasshaven/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
+        let host_w = wide(host);
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let result = (|| {
+            if connect.is_null() {
+                return None;
+            }
+            let path_w = wide(path);
+            let method_w = wide(method);
+            let request = WinHttpOpenRequest(
+                connect,
+                PCWSTR(method_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
+            );
+            if request.is_null() {
+                return None;
+            }
+            let out = (|| {
+                // No trailing nul: the length is passed along with it.
+                let head: Vec<u16> = headers.join("\r\n").encode_utf16().collect();
+                let body = body.unwrap_or(&[]);
+                let len = body.len() as u32;
+                let ptr = if body.is_empty() { None } else { Some(body.as_ptr() as *const core::ffi::c_void) };
+                WinHttpSendRequest(request, if head.is_empty() { None } else { Some(&head) }, ptr, len, len, 0).ok()?;
+                WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
+                let mut status = 0u32;
+                let mut size = 4u32;
+                let mut index = 0u32;
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some(&mut status as *mut u32 as *mut _),
+                    &mut size,
+                    &mut index,
+                )
+                .ok()?;
+                let mut text = Vec::new();
+                loop {
+                    let mut available = 0u32;
+                    WinHttpQueryDataAvailable(request, &mut available).ok()?;
+                    if available == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; available as usize];
+                    let mut read = 0u32;
+                    WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, available, &mut read).ok()?;
+                    text.extend_from_slice(&chunk[..read as usize]);
+                    if text.len() > max {
+                        return None;
+                    }
+                }
+                Some((status, String::from_utf8(text).ok()?))
+            })();
+            let _ = WinHttpCloseHandle(request);
+            out
+        })();
+        if !connect.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+        }
+        let _ = WinHttpCloseHandle(session);
+        result
+    }
+}
+
 /// Makes text safe to put in a URL query (for the city name).
 pub fn url_encode(s: &str) -> String {
     let mut out = String::new();

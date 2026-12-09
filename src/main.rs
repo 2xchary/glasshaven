@@ -17,6 +17,7 @@ mod claude_status;
 mod desktop_items;
 mod dock;
 mod gfx;
+mod github;
 mod glass;
 mod home;
 mod island;
@@ -112,6 +113,16 @@ const WM_APP_CALENDAR: u32 = WM_APP + 60;
 const TIMER_CALENDAR: usize = 60;
 /// One quick retry after a calendar could not be read (no internet yet after waking up).
 const TIMER_CALENDAR_RETRY: usize = 61;
+/// News from the GitHub threads (a sign-in code, a token, pull requests).
+static GITHUB: Mutex<Vec<github::Event>> = Mutex::new(Vec::new());
+/// Bumped to stop a sign-in that is waiting for its code (cancelled or restarted).
+static GITHUB_SIGN_IN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The token from signing in with a code (None = use the GitHub CLI's, if any).
+/// Only ever kept in memory and in the encrypted file; never logged.
+static GITHUB_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+const WM_APP_GITHUB: u32 = WM_APP + 70;
+/// Pull requests are fetched again every 5 minutes.
+const TIMER_GITHUB: usize = 70;
 const HOTKEY_QUIT: i32 = 1;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
@@ -341,6 +352,7 @@ fn run() -> Result<()> {
         SetTimer(controller, TIMER_CONFIG, 10_000, None);
         SetTimer(controller, TIMER_STEAM, 30 * 60 * 1000, None);
         SetTimer(controller, TIMER_CALENDAR, 15 * 60 * 1000, None);
+        SetTimer(controller, TIMER_GITHUB, 5 * 60 * 1000, None);
         watch_desktop();
 
         println!("Glasshaven dock running. Quit: Ctrl+Alt+Shift+Q (or Ctrl+C here). Recover: homebase --restore");
@@ -451,6 +463,10 @@ impl App {
         self.data.cal_links = config.calendars.clone();
         start_calendar(config.calendars.clone());
         start_weather(config);
+        if let Ok(mut g) = GITHUB_TOKEN.lock() {
+            *g = github::load_token();
+        }
+        start_github_fetch();
     }
 
     fn sample_system(&mut self) {
@@ -922,6 +938,34 @@ impl App {
                     }
                 }
                 self.invalidate_card(CardKind::Calendar);
+            }
+            Action::GitHubConnect => {
+                self.data.github = github::GitHub::Starting;
+                start_github_sign_in();
+                self.invalidate_card(CardKind::GitHub);
+            }
+            Action::GitHubOpenCode => {
+                if let github::GitHub::Code { user_code, page } = &self.data.github {
+                    github::set_clipboard(user_code);
+                    if github::safe_page(page) {
+                        open_path(page);
+                    }
+                }
+            }
+            Action::GitHubCancel => {
+                GITHUB_SIGN_IN.fetch_add(1, Ordering::SeqCst); // the waiting thread stops
+                self.data.github = github::GitHub::Checking;
+                start_github_fetch(); // back to the CLI's sign-in, if there is one
+                self.invalidate_card(CardKind::GitHub);
+            }
+            Action::GitHubDisconnect => {
+                github::forget_token();
+                if let Ok(mut g) = GITHUB_TOKEN.lock() {
+                    *g = None;
+                }
+                self.data.github = github::GitHub::Checking;
+                start_github_fetch();
+                self.invalidate_card(CardKind::GitHub);
             }
             Action::SetWater(n) => {
                 let w = self.data.store.water_today(&today);
@@ -1489,6 +1533,12 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     TIMER_SYSTEM => app.sample_system(),
                     TIMER_WEATHER => start_weather(store::Config::load()),
                     TIMER_CALENDAR => start_calendar(app.data.cal_links.clone()),
+                    TIMER_GITHUB => {
+                        // Not in the middle of signing in.
+                        if !matches!(app.data.github, github::GitHub::Starting | github::GitHub::Code { .. }) {
+                            start_github_fetch();
+                        }
+                    }
                     TIMER_CALENDAR_RETRY => unsafe {
                         let _ = KillTimer(controller, TIMER_CALENDAR_RETRY);
                         start_calendar(app.data.cal_links.clone());
@@ -1550,6 +1600,14 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 }
                 app.invalidate(); // the highlighted app changed
+                return Some(LRESULT(0));
+            }
+            WM_APP_GITHUB => {
+                let events = GITHUB.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+                for e in events {
+                    app.github_event(e);
+                }
+                app.invalidate_card(cards::CardKind::GitHub);
                 return Some(LRESULT(0));
             }
             WM_APP_CALENDAR => {
@@ -2024,6 +2082,110 @@ fn open_path(path: &str) {
             windows::core::PCWSTR::null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+/// Hands news from a GitHub thread to the window.
+fn github_send(e: github::Event) {
+    if let Ok(mut g) = GITHUB.lock() {
+        g.push(e);
+    }
+    let controller = HWND(CONTROLLER.load(Ordering::SeqCst) as _);
+    unsafe {
+        let _ = PostMessageW(controller, WM_APP_GITHUB, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Fetches pull requests on a worker thread, with the saved sign-in or else the
+/// GitHub CLI's.
+fn start_github_fetch() {
+    let own = GITHUB_TOKEN.lock().ok().and_then(|g| g.clone());
+    std::thread::spawn(move || {
+        let via_cli = own.is_none();
+        let Some(token) = own.or_else(github::cli_token) else {
+            github_send(github::Event::NoSignIn);
+            return;
+        };
+        github_send(github::Event::Fetched { via_cli, result: github::fetch(&token) });
+    });
+}
+
+/// Signing in with a code: asks GitHub for one, then waits until it was entered.
+fn start_github_sign_in() {
+    let round = GITHUB_SIGN_IN.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let still = || GITHUB_SIGN_IN.load(Ordering::SeqCst) == round;
+        let code = match github::request_code() {
+            Ok(c) => c,
+            Err(e) => {
+                if still() {
+                    github_send(github::Event::SignInFailed(e));
+                }
+                return;
+            }
+        };
+        if !still() {
+            return;
+        }
+        github_send(github::Event::Code { user_code: code.user_code.clone(), page: code.page.clone() });
+        match github::wait_for_token(&code, still) {
+            Ok(token) if still() => github_send(github::Event::Token(token)),
+            Err(e) if still() && !e.is_empty() => github_send(github::Event::SignInFailed(e)),
+            _ => {}
+        }
+    });
+}
+
+impl App {
+    fn github_event(&mut self, e: github::Event) {
+        use github::{Event, Fetch, GitHub};
+        let signing_in = matches!(self.data.github, GitHub::Starting | GitHub::Code { .. });
+        match e {
+            Event::Code { user_code, page } => {
+                // Copy the code and open the page, so it can just be pasted there.
+                github::set_clipboard(&user_code);
+                if github::safe_page(&page) {
+                    open_path(&page);
+                }
+                self.data.github = GitHub::Code { user_code, page };
+            }
+            Event::Token(token) => {
+                let saved = github::save_token(&token);
+                if let Ok(mut g) = GITHUB_TOKEN.lock() {
+                    *g = Some(token);
+                }
+                let note = if saved { String::new() } else { "Signed in, but couldn't save it for next time".into() };
+                self.data.github = GitHub::Connected { via_cli: false, prs: None, note };
+                start_github_fetch();
+            }
+            Event::SignInFailed(note) => self.data.github = GitHub::SignedOut { note },
+            // A refresh finishing mid sign-in mustn't hide the code.
+            _ if signing_in => {}
+            Event::NoSignIn => self.data.github = GitHub::SignedOut { note: String::new() },
+            Event::Fetched { via_cli, result } => match result {
+                Fetch::Ok(prs) => self.data.github = GitHub::Connected { via_cli, prs: Some(prs), note: String::new() },
+                Fetch::SignedOut => {
+                    let note = if via_cli {
+                        "GitHub CLI is signed out".to_string()
+                    } else {
+                        github::forget_token();
+                        if let Ok(mut g) = GITHUB_TOKEN.lock() {
+                            *g = None;
+                        }
+                        "GitHub signed you out. Connect again.".to_string()
+                    };
+                    self.data.github = GitHub::SignedOut { note };
+                }
+                Fetch::Failed(note) => {
+                    // Keep what was shown; just say it is out of date.
+                    let prs = match &self.data.github {
+                        GitHub::Connected { prs, .. } => prs.clone(),
+                        _ => None,
+                    };
+                    self.data.github = GitHub::Connected { via_cli, prs, note };
+                }
+            },
+        }
     }
 }
 
