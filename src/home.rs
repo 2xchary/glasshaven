@@ -522,3 +522,77 @@ impl Painter<'_> {
         self.scale
     }
 }
+
+/// Album art and music player drawing.
+impl Painter<'_> {
+    /// A picture filling a rounded rectangle, cropped (not squashed) to fit.
+    pub fn image_cover(&self, bmp: &IWICBitmap, r: D2D_RECT_F, radius: f32, opacity: f32) {
+        use windows::Foundation::Numerics::Matrix3x2;
+        use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP};
+        unsafe {
+            let Ok(b) = self.rt.CreateBitmapFromWicBitmap(bmp, None) else { return };
+            let size = b.GetSize();
+            if size.width <= 0.0 || size.height <= 0.0 {
+                return;
+            }
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let k = (w / size.width).max(h / size.height);
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            let place = D2D1_BRUSH_PROPERTIES {
+                opacity,
+                transform: Matrix3x2 {
+                    M11: k,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: k,
+                    M31: r.left + (w - size.width * k) / 2.0,
+                    M32: r.top + (h - size.height * k) / 2.0,
+                },
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&b, Some(&props), Some(&place)) else { return };
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
+    /// A rounded rectangle shaded from one color (top left) to another (bottom right).
+    pub fn gradient(&self, r: D2D_RECT_F, radius: f32, from: D2D1_COLOR_F, to: D2D1_COLOR_F) {
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        };
+        unsafe {
+            use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: from }, D2D1_GRADIENT_STOP { position: 1.0, color: to }];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: r.left, y: r.top },
+                endPoint: D2D_POINT_2F { x: r.right, y: r.bottom },
+            };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else { return };
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
+    /// A filled shape through the given points (play triangles and such).
+    pub fn polygon(&self, pts: &[(f32, f32)], c: D2D1_COLOR_F) {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED};
+        let Some(&(x0, y0)) = pts.first() else { return };
+        unsafe {
+            let Ok(path) = self.gfx.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(D2D_POINT_2F { x: x0, y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x, y });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.color(c);
+            self.rt.FillGeometry(&path, &self.brush, None);
+        }
+    }
+}

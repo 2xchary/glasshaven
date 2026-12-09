@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
@@ -101,6 +101,8 @@ pub struct HomeData {
     pub cal_view: CalView,
     /// A short message on the Calendar card ("That isn't a calendar link", ...).
     pub cal_note: String,
+    /// The playing song's cover (by file) and its main color, loaded once per cover.
+    music_art: Option<(String, Option<IWICBitmap>, (u8, u8, u8))>,
 }
 
 impl HomeData {
@@ -123,6 +125,7 @@ impl HomeData {
             cal_links: Vec::new(),
             cal_view: CalView::Upcoming,
             cal_note: String::new(),
+            music_art: None,
         }
     }
 }
@@ -205,24 +208,169 @@ pub fn draw(kind: CardKind, p: &mut Painter, (w, h): (f32, f32), d: &mut HomeDat
     }
 }
 
+/// Loads a cover picture to fit in `max` pixels (keeping its shape) and finds
+/// its main color, from the picture shrunk down to a single pixel.
+fn load_cover(gfx: &crate::gfx::Gfx, path: &str, max: u32) -> Option<(IWICBitmap, (u8, u8, u8))> {
+    use windows::Win32::Graphics::Imaging::*;
+    let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let decoder = gfx
+            .wic
+            .CreateDecoderFromFilename(
+                windows::core::PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+            )
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut fw, mut fh) = (0u32, 0u32);
+        frame.GetSize(&mut fw, &mut fh).ok()?;
+        if fw == 0 || fh == 0 {
+            return None;
+        }
+        let k = (max as f32 / fw.max(fh) as f32).min(1.0);
+        let scaled = |w: u32, h: u32| -> Option<IWICBitmap> {
+            let scaler = gfx.wic.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&frame, w.max(1), h.max(1), WICBitmapInterpolationModeFant).ok()?;
+            let conv = gfx.wic.CreateFormatConverter().ok()?;
+            conv.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeMedianCut)
+                .ok()?;
+            gfx.wic.CreateBitmapFromSource(&conv, WICBitmapCacheOnLoad).ok()
+        };
+        let bmp = scaled((fw as f32 * k) as u32, (fh as f32 * k) as u32)?;
+        let mut px = [0u8; 4];
+        let color = scaled(1, 1)
+            .and_then(|one| one.CopyPixels(std::ptr::null(), 4, &mut px).ok())
+            .map(|_| vivid((px[2], px[1], px[0])))
+            .unwrap_or(VIOLET);
+        Some((bmp, color))
+    }
+}
+
+/// Turns a cover's average color into a bright accent; grey covers get violet.
+fn vivid((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    let (r, g, b) = (r as f32, g as f32, b as f32);
+    if r.max(g).max(b) - r.min(g).min(b) < 18.0 {
+        return VIOLET;
+    }
+    let avg = (r + g + b) / 3.0;
+    let sat = |c: f32| avg + (c - avg) * 1.7;
+    let (r, g, b) = (sat(r), sat(g), sat(b));
+    let k = 240.0 / r.max(g).max(b).max(1.0);
+    let f = |c: f32| (c * k).clamp(40.0, 255.0) as u8;
+    (f(r), f(g), f(b))
+}
+
+fn mmss(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A square of color with a music note, for songs without a cover.
+fn note_tile(p: &mut Painter, r: D2D_RECT_F, accent: (u8, u8, u8)) {
+    p.gradient(r, 10.0, c(accent, 0.95), c(BLUE, 0.85));
+    let size = (r.bottom - r.top) * 0.42;
+    p.text("♪", r, size, 600, 0, white(0.95));
+}
+
 fn now_playing(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let inner = w - 2.0 * PAD_X;
+    let card = rect(0.0, 0.0, w, h);
     let Some(m) = d.media.clone() else {
-        let y = header(p, w, "Now playing", "Nothing playing right now");
-        p.text("Play something in any app and it shows here.", rect(PAD_X, y + 8.0, w - 2.0 * PAD_X, 18.0), 12.0, 400, -1, white(0.7));
+        p.gradient(card, 8.0, c(VIOLET, 0.30), c(BLUE, 0.12));
+        header(p, w, "Now playing", "");
+        let s = (h - PAD_Y - 44.0 - PAD_Y).min(96.0).max(40.0);
+        let tile = rect(PAD_X, PAD_Y + 30.0, s, s);
+        note_tile(p, tile, VIOLET);
+        let tx = PAD_X + s + 16.0;
+        let ty = PAD_Y + 30.0 + s / 2.0;
+        p.text("Nothing playing", rect(tx, ty - 22.0, w - tx - PAD_X, 22.0), 16.0, 600, -1, white(1.0));
+        p.text("Play music in any app and it shows here", rect(tx, ty + 2.0, w - tx - PAD_X, 18.0), 12.0, 400, -1, white(0.75));
         return;
     };
-    let y = header(p, w, "Now playing", &m.app);
-    if m.playing {
-        crate::home::eq_bars(p, w - PAD_X - 18.0, PAD_Y + 16.0, 14.0, white(0.9));
+
+    // The cover and its color, loaded once per song.
+    let path = m.cover.clone().unwrap_or_default();
+    if d.music_art.as_ref().map(|a| a.0.as_str()) != Some(path.as_str()) {
+        let loaded = if path.is_empty() { None } else { load_cover(p.gfx, &path, 360) };
+        d.music_art = Some(match loaded {
+            Some((b, col)) => (path.clone(), Some(b), col),
+            None => (path.clone(), None, VIOLET),
+        });
     }
-    p.text(&m.title, rect(PAD_X, y + 6.0, w - 2.0 * PAD_X, 22.0), 16.0, 600, -1, white(1.0));
-    p.text(&m.artist, rect(PAD_X, y + 30.0, w - 2.0 * PAD_X, 18.0), 12.5, 400, -1, white(0.75));
-    let labels = ["Previous", if m.playing { "Pause" } else { "Play" }, "Next"];
-    let acts = [Action::Media(2), Action::Media(0), Action::Media(1)];
-    let bw = ((w - 2.0 * PAD_X) - 16.0) / 3.0;
-    let by = (h - PAD_Y - 30.0).max(y + 58.0);
-    for i in 0..3 {
-        button(p, PAD_X + i as f32 * (bw + 8.0), by, bw, labels[i], acts[i].clone());
+    let (art, accent) = d.music_art.as_ref().map(|a| (a.1.clone(), a.2)).unwrap_or((None, VIOLET));
+
+    // Background: the cover itself, washed in its own color so the text stays readable.
+    if let Some(b) = &art {
+        p.image_cover(b, card, 8.0, 0.6);
+    }
+    p.gradient(card, 8.0, c(accent, 0.38), rgba(14, 8, 30, 0.62));
+
+    // Header.
+    let title = if m.app.is_empty() { "NOW PLAYING".to_string() } else { format!("NOW PLAYING · {}", m.app.to_uppercase()) };
+    p.text(&title, rect(PAD_X, PAD_Y, inner - 30.0, 16.0), 11.0, 600, -1, white(0.85));
+    if m.playing {
+        crate::home::eq_bars(p, w - PAD_X - 18.0, PAD_Y + 14.0, 14.0, c(accent, 1.0));
+    }
+
+    // Bottom up: buttons, then the timeline, then cover and words above.
+    let has_time = m.duration_ms > 0;
+    let cy = h - PAD_Y - 21.0;
+    let bar_y = cy - 21.0 - 24.0;
+    let top = PAD_Y + 28.0;
+    let words_bottom = if has_time { bar_y - 14.0 } else { cy - 21.0 - 12.0 };
+    let s = (words_bottom - top).min(inner * 0.42).min(132.0).max(36.0);
+    let cover_r = rect(PAD_X, top, s, s);
+    p.fill(rect(PAD_X + 2.0, top + 4.0, s, s), 10.0, rgba(0, 0, 0, 0.28)); // shadow
+    match &art {
+        Some(b) => {
+            p.image_cover(b, cover_r, 10.0, 1.0);
+            p.outline(cover_r, 10.0, white(0.18), 1.0);
+        }
+        None => note_tile(p, cover_r, accent),
+    }
+    let tx = PAD_X + s + 16.0;
+    let tw = w - tx - PAD_X;
+    let mid = top + s / 2.0;
+    let has_album = !m.album.is_empty() && m.album != m.title;
+    let ty = mid - if has_album { 34.0 } else { 24.0 };
+    p.text(&m.title, rect(tx, ty, tw, 26.0), 19.0, 700, -1, white(1.0));
+    p.text(&m.artist, rect(tx, ty + 27.0, tw, 20.0), 13.5, 500, -1, white(0.9));
+    if has_album {
+        p.text(&m.album, rect(tx, ty + 47.0, tw, 18.0), 12.0, 400, -1, white(0.65));
+    }
+
+    // Timeline.
+    if has_time {
+        let pos = m.position_now();
+        let frac = (pos as f32 / m.duration_ms as f32).clamp(0.0, 1.0);
+        let bar = rect(PAD_X, bar_y, inner, 5.0);
+        p.fill(bar, 2.5, white(0.22));
+        p.gradient(rect(PAD_X, bar_y, (inner * frac).max(5.0), 5.0), 2.5, c(accent, 1.0), white(0.95));
+        p.dot(PAD_X + inner * frac, bar_y + 2.5, 6.0, white(1.0));
+        p.text(&mmss(pos), rect(PAD_X, bar_y + 9.0, 80.0, 16.0), 11.0, 500, -1, white(0.8));
+        p.text(&mmss(m.duration_ms), rect(w - PAD_X - 80.0, bar_y + 9.0, 80.0, 16.0), 11.0, 500, 1, white(0.8));
+    }
+
+    // Controls: previous, a big play/pause, next.
+    let cx = w / 2.0;
+    let ink = rgba(24, 14, 44, 1.0);
+    p.hit(rect(cx - 24.0, cy - 24.0, 48.0, 48.0), Action::Media(0));
+    p.dot(cx, cy + 2.0, 22.0, rgba(0, 0, 0, 0.25));
+    p.dot(cx, cy, 22.0, white(1.0));
+    if m.playing {
+        p.fill(rect(cx - 7.0, cy - 8.0, 5.0, 16.0), 1.5, ink);
+        p.fill(rect(cx + 2.0, cy - 8.0, 5.0, 16.0), 1.5, ink);
+    } else {
+        p.polygon(&[(cx - 5.0, cy - 9.0), (cx - 5.0, cy + 9.0), (cx + 10.0, cy)], ink);
+    }
+    for (dir, action) in [(-1.0f32, Action::Media(2)), (1.0, Action::Media(1))] {
+        let x = cx + dir * 74.0;
+        p.hit(rect(x - 22.0, cy - 20.0, 44.0, 40.0), action);
+        // A triangle pointing outwards with a bar at its tip.
+        p.polygon(&[(x - dir * 7.0, cy - 8.0), (x - dir * 7.0, cy + 8.0), (x + dir * 6.0, cy)], white(0.95));
+        p.fill(rect(x + dir * 6.0 - if dir > 0.0 { 0.0 } else { 2.5 }, cy - 8.0, 2.5, 16.0), 1.0, white(0.95));
     }
 }
 
