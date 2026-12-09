@@ -856,23 +856,88 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
         gauges.push(("GPU", g, ORANGE));
     }
     gauges.push(("Disk", d.sys.disk, GREEN));
-    let cell = (w - 2.0 * PAD_X) / gauges.len() as f32;
-    let radius = (cell / 2.0 - 8.0).min(26.0);
+    let s = d.sys;
+    let inner = w - 2.0 * PAD_X;
+
+    // From the bottom up: battery bar, then a row of tiles, then the rings fill the rest.
+    let battery_h = if d.battery.is_some() { 30.0 + 14.0 } else { 0.0 };
+    let tiles_h = 50.0;
+    let tiles_y = h - PAD_Y - battery_h - tiles_h;
+    let ring_area = tiles_y - 12.0 - y0;
+
+    let cell = inner / gauges.len() as f32;
+    let below = 8.0 + 16.0 + 14.0; // gap, name, detail line
+    let radius = (cell / 2.0 - 10.0).min((ring_area - below) / 2.0).min(42.0).max(18.0);
+    let block = radius * 2.0 + below;
+    let cy = y0 + ((ring_area - block) / 2.0).max(0.0) + radius;
+    let gb = |tenths: u16| format!("{}.{}", tenths / 10, tenths % 10);
     for (i, (label, pct, color)) in gauges.iter().enumerate() {
         let cx = PAD_X + cell * (i as f32 + 0.5);
-        let cy = y0 + radius + 4.0;
-        p.arc(cx, cy, radius, 1.0, white(0.15), 6.0);
-        p.arc(cx, cy, radius, *pct as f32 / 100.0, c(*color, 1.0), 6.0);
-        p.text(&pct.to_string(), rect(cx - radius, cy - 12.0, radius * 2.0, 24.0), 15.0, 600, 0, white(1.0));
-        p.text(label, rect(cx - cell / 2.0, cy + radius + 6.0, cell, 16.0), 11.0, 400, 0, white(0.85));
+        let stroke = (radius * 0.17).clamp(6.0, 8.0);
+        p.arc(cx, cy, radius, 1.0, white(0.15), stroke);
+        p.arc(cx, cy, radius, *pct as f32 / 100.0, c(*color, 1.0), stroke);
+        let big = (radius * 0.5).clamp(15.0, 21.0);
+        p.text(&format!("{pct}%"), rect(cx - radius, cy - big * 0.8, radius * 2.0, big * 1.6), big, 600, 0, white(1.0));
+        p.text(label, rect(cx - cell / 2.0, cy + radius + 8.0, cell, 16.0), 12.0, 600, 0, white(0.92));
+        let detail = match *label {
+            "CPU" if s.cores > 0 => format!("{} cores", s.cores),
+            "RAM" if s.ram_total > 0 => format!("{} / {} GB", gb(s.ram_used), gb(s.ram_total)),
+            "GPU" => "3D engine".to_string(),
+            "Disk" if s.disk_total > 0 => format!("{} GB free", s.disk_free),
+            _ => String::new(),
+        };
+        p.text(&detail, rect(cx - cell / 2.0, cy + radius + 24.0, cell, 14.0), 10.5, 400, 0, white(0.65));
     }
+
+    // Tiles: how long the laptop has been on, when it started, what's running.
+    let up = s.uptime_min;
+    let uptime = match (up / 1440, up / 60 % 24, up % 60) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, m) => format!("{d}d {h}h {m}m"),
+    };
+    let started = match s.boot {
+        Some((dow, day, hour, min)) => {
+            let h12 = match hour % 12 {
+                0 => 12,
+                x => x,
+            };
+            let ampm = if hour < 12 { "AM" } else { "PM" };
+            if day == d.now.wDay && up < 1440 {
+                format!("{h12}:{min:02} {ampm}")
+            } else {
+                format!("{} {h12}:{min:02} {ampm}", &DAYS_LONG[dow as usize % 7][..3])
+            }
+        }
+        None => "-".to_string(),
+    };
+    let tiles = [("Uptime", uptime), ("Started", started), ("Processes", s.processes.to_string())];
+    let gap = 8.0;
+    let tw = (inner - gap * 2.0) / 3.0;
+    for (i, (name, value)) in tiles.iter().enumerate() {
+        let r = rect(PAD_X + i as f32 * (tw + gap), tiles_y, tw, tiles_h);
+        p.fill(r, 10.0, white(0.08));
+        p.text(name, rect(r.left + 10.0, tiles_y + 7.0, tw - 20.0, 14.0), 10.5, 400, -1, white(0.65));
+        p.text(value, rect(r.left + 10.0, tiles_y + 22.0, tw - 20.0, 20.0), 13.5, 600, -1, white(1.0));
+    }
+
     if let Some((pct, charging)) = d.battery {
-        let by = h - PAD_Y - 22.0;
-        p.text(&format!("Battery {pct}%"), rect(PAD_X, by - 4.0, 140.0, 16.0), 12.0, 400, -1, white(1.0));
-        p.text(if charging { "Charging" } else { "On battery" }, rect(w - PAD_X - 120.0, by - 4.0, 120.0, 16.0), 11.0, 400, 1, white(0.8));
-        let bar = rect(PAD_X, by + 16.0, w - 2.0 * PAD_X, 8.0);
+        let by = h - PAD_Y - 30.0;
+        p.text(&format!("Battery {pct}%"), rect(PAD_X, by - 2.0, 160.0, 18.0), 12.0, 600, -1, white(1.0));
+        let state = if charging {
+            if pct >= 100 { "Fully charged".to_string() } else { "Charging".to_string() }
+        } else {
+            match s.battery_left_min {
+                Some(m) if m >= 60 => format!("{}h {}m left", m / 60, m % 60),
+                Some(m) => format!("{m}m left"),
+                None => "On battery".to_string(),
+            }
+        };
+        p.text(&state, rect(w - PAD_X - 160.0, by - 2.0, 160.0, 18.0), 11.0, 400, 1, white(0.8));
+        let color = if charging || pct > 20 { GREEN } else if pct > 10 { ORANGE } else { (255, 120, 120) };
+        let bar = rect(PAD_X, by + 22.0, inner, 8.0);
         p.fill(bar, 4.0, white(0.15));
-        p.fill(rect(bar.left, bar.top, (bar.right - bar.left) * pct as f32 / 100.0, 8.0), 4.0, c(GREEN, 1.0));
+        p.fill(rect(bar.left, bar.top, (inner * pct as f32 / 100.0).max(8.0), 8.0), 4.0, c(color, 1.0));
     }
 }
 

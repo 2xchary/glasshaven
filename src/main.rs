@@ -462,6 +462,24 @@ impl App {
             self.invalidate_card(cards::CardKind::System);
         }
         self.check_alerts(&st);
+        // Safety net for the old taskbar: Windows sometimes brings it back (or turns
+        // auto-hide off) without an event the hook sees, e.g. after sleep or a
+        // settings change. Every 3 seconds, put it back the way Homebase needs it.
+        if !self.peeking
+            && self.classic.is_none()
+            && !self.display_storm
+            && !self.quick_settings_open
+            && !taskbar::PEEKING.load(Ordering::SeqCst)
+        {
+            if !taskbar::autohide_on() {
+                eprintln!("taskbar watchdog: auto-hide was off, turning it back on");
+                taskbar::set_autohide(true);
+            }
+            if taskbar::any_visible() {
+                eprintln!("taskbar watchdog: the Windows taskbar was showing, hiding it");
+                taskbar::hide_all();
+            }
+        }
         // The dock's Wi-Fi, volume and battery follow along every 3 seconds.
         if st != self.status {
             self.status = st;

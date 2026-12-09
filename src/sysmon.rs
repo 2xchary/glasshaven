@@ -1,14 +1,17 @@
-//! CPU, memory, GPU and disk use for the System card.
+//! CPU, memory, GPU and disk use, uptime and battery time for the System card.
 
 use windows::core::w;
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
 };
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct SysStats {
@@ -16,11 +19,40 @@ pub struct SysStats {
     pub ram: u8,
     pub gpu: Option<u8>,
     pub disk: u8,
+    /// Memory in use and installed, in tenths of a GB.
+    pub ram_used: u16,
+    pub ram_total: u16,
+    /// Free and total space on C:, in GB.
+    pub disk_free: u32,
+    pub disk_total: u32,
+    /// Minutes since Windows started (time asleep included, like Task Manager).
+    pub uptime_min: u64,
+    /// When Windows started, local time: (day of week 0-6, day of month, hour, minute).
+    pub boot: Option<(u16, u16, u16, u16)>,
+    pub processes: u32,
+    pub cores: u32,
+    /// Minutes of battery left, when unplugged and Windows has an estimate.
+    pub battery_left_min: Option<u32>,
 }
 
 pub struct SysMon {
     last: Option<(u64, u64)>, // (idle, total)
     gpu_query: Option<(isize, isize)>,
+    boot: Option<(u16, u16, u16, u16)>,
+}
+
+/// The local time Windows started, worked out once from the clock and the uptime.
+fn boot_time() -> Option<(u16, u16, u16, u16)> {
+    unsafe {
+        let now = GetLocalTime();
+        let mut f = FILETIME::default();
+        SystemTimeToFileTime(&now, &mut f).ok()?;
+        let b = ft(f).checked_sub(GetTickCount64() * 10_000)?;
+        let bf = FILETIME { dwLowDateTime: b as u32, dwHighDateTime: (b >> 32) as u32 };
+        let mut st = SYSTEMTIME::default();
+        FileTimeToSystemTime(&bf, &mut st).ok()?;
+        Some((st.wDayOfWeek, st.wDay, st.wHour, st.wMinute))
+    }
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -42,7 +74,7 @@ impl SysMon {
                 }
             }
         }
-        SysMon { last: None, gpu_query }
+        SysMon { last: None, gpu_query, boot: boot_time() }
     }
 
     pub fn sample(&mut self) -> SysStats {
@@ -63,11 +95,30 @@ impl SysMon {
             let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
             if GlobalMemoryStatusEx(&mut mem).is_ok() {
                 s.ram = mem.dwMemoryLoad as u8;
+                let tenths = |b: u64| (b as f64 / 1_073_741_824.0 * 10.0).round() as u16;
+                s.ram_total = tenths(mem.ullTotalPhys);
+                s.ram_used = tenths(mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys));
             }
 
             let (mut free, mut total) = (0u64, 0u64);
             if GetDiskFreeSpaceExW(w!("C:\\"), None, Some(&mut total), Some(&mut free)).is_ok() && total > 0 {
                 s.disk = (100 - free * 100 / total) as u8;
+                s.disk_free = (free / 1_000_000_000) as u32;
+                s.disk_total = (total / 1_000_000_000) as u32;
+            }
+
+            s.uptime_min = GetTickCount64() / 60_000;
+            s.boot = self.boot;
+            s.cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(0);
+
+            let mut perf = PERFORMANCE_INFORMATION { cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+            if GetPerformanceInfo(&mut perf, perf.cb).is_ok() {
+                s.processes = perf.ProcessCount;
+            }
+
+            let mut power = SYSTEM_POWER_STATUS::default();
+            if GetSystemPowerStatus(&mut power).is_ok() && power.ACLineStatus == 0 && power.BatteryLifeTime != u32::MAX {
+                s.battery_left_min = Some(power.BatteryLifeTime / 60);
             }
 
             if let Some((q, c)) = self.gpu_query {
