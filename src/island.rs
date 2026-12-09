@@ -23,11 +23,11 @@ use crate::sysmon::SysStats;
 
 // Sizes in DIPs.
 const PILL: (f32, f32) = (190.0, 36.0);
-const ALERT: (f32, f32) = (340.0, 36.0);
+pub const ALERT: (f32, f32) = (340.0, 36.0);
 const SHEET: (f32, f32) = (360.0, 252.0);
 const TOP: f32 = 8.0;
 /// Space between the island and the clock pod.
-const GAP: f32 = 12.0;
+pub const GAP: f32 = 12.0;
 
 /// Everything the island shows, gathered by the app before each paint.
 pub struct View<'a> {

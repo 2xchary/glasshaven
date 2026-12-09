@@ -62,12 +62,8 @@ pub fn start(target: HWND, msg: u32) {
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let vk_now = VIRTUAL_KEY(k.vkCode as u16);
-        if GAME.load(Ordering::SeqCst) && (vk_now == VK_LWIN || vk_now == VK_RWIN) {
-            // Forget a press that began before the game came up.
-            WIN_DOWN.store(false, Ordering::SeqCst);
-        }
-        if k.dwExtraInfo != MAGIC && ENABLED.load(Ordering::SeqCst) && !GAME.load(Ordering::SeqCst) {
+        if k.dwExtraInfo != MAGIC && ENABLED.load(Ordering::SeqCst) {
+            let game = GAME.load(Ordering::SeqCst);
             let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
             let vk = VIRTUAL_KEY(k.vkCode as u16);
             if vk == VK_LWIN || vk == VK_RWIN {
@@ -77,9 +73,11 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                     }
                 } else if WIN_DOWN.swap(false, Ordering::SeqCst) && !OTHER_KEY.load(Ordering::SeqCst) {
                     // A lone tap: hide it from Start, then open the launcher.
+                    // WPARAM 1 = over a game: the app lets the game step aside first.
                     send(&[(MASK_KEY, false), (MASK_KEY, true), (vk, true)]);
                     let target = HWND(TARGET.load(Ordering::SeqCst) as _);
-                    let _ = unsafe { PostMessageW(target, TARGET_MSG.load(Ordering::SeqCst), WPARAM(0), LPARAM(0)) };
+                    let from_game = WPARAM(game as usize);
+                    let _ = unsafe { PostMessageW(target, TARGET_MSG.load(Ordering::SeqCst), from_game, LPARAM(0)) };
                     return LRESULT(1);
                 }
             } else if down && WIN_DOWN.load(Ordering::SeqCst) {

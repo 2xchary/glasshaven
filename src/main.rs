@@ -92,6 +92,8 @@ const TIMER_DISARM: usize = 20; // launcher; kept apart from the dock timers
 const TIMER_GAME: usize = 40;
 /// Display changes came in a burst: fires once they have stopped for a while.
 const TIMER_DISPLAY_CALM: usize = 41;
+/// Win tapped over a game: open the launcher once the game has had a moment to step aside.
+const TIMER_GAME_LAUNCHER: usize = 42;
 /// How long nothing full-screen must be in front before game mode ends. Longer than
 /// a game's screen-mode switch, so the dock never pops up in the middle of one.
 const GAME_SETTLE_MS: u128 = 2500;
@@ -541,14 +543,35 @@ impl App {
             }
             self.game = Some(std::time::Instant::now());
         } else if self.game.is_some_and(|t| t.elapsed().as_millis() >= GAME_SETTLE_MS) {
-            eprintln!("game mode off");
-            self.game = None;
-            keyhook::GAME.store(false, Ordering::SeqCst);
-            unsafe {
-                let _ = KillTimer(controller, TIMER_GAME);
-            }
-            self.run_pending_rebuild();
+            self.end_game_mode();
         }
+        self.sync_dock_visibility();
+    }
+
+    fn end_game_mode(&mut self) {
+        eprintln!("game mode off");
+        self.game = None;
+        keyhook::GAME.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = KillTimer(self.controller(), TIMER_GAME);
+        }
+        self.run_pending_rebuild();
+    }
+
+    /// Win tapped over a game, a moment later (TIMER_GAME_LAUNCHER): the launcher
+    /// takes the front, which sends the game aside, and the dock comes back with it.
+    fn launcher_from_game(&mut self) {
+        if !self.launcher.as_ref().is_some_and(|l| l.visible) {
+            self.toggle_launcher();
+        }
+        if self.game.is_some() {
+            self.end_game_mode();
+        }
+        self.sync_dock_visibility();
+    }
+
+    /// Docks (and the island) hide while standing still and come back after.
+    fn sync_dock_visibility(&mut self) {
         let hide = self.standing_still();
         let mut changed = false;
         for dock in &mut self.docks {
@@ -1420,6 +1443,10 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     },
                     TIMER_GAME => app.check_fullscreen(),
+                    TIMER_GAME_LAUNCHER => unsafe {
+                        let _ = KillTimer(controller, TIMER_GAME_LAUNCHER);
+                        app.launcher_from_game();
+                    },
                     TIMER_DISPLAY_CALM => unsafe {
                         let _ = KillTimer(controller, TIMER_DISPLAY_CALM);
                         eprintln!("display changes stopped");
@@ -1581,6 +1608,13 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                 return Some(LRESULT(0));
             }
             WM_APP_LAUNCHER => {
+                if wparam.0 == 1 {
+                    // From a game: give it a moment so the launcher doesn't land mid-switch.
+                    unsafe {
+                        SetTimer(controller, TIMER_GAME_LAUNCHER, 250, None);
+                    }
+                    return Some(LRESULT(0));
+                }
                 app.toggle_launcher();
                 return Some(LRESULT(0));
             }

@@ -227,8 +227,9 @@ impl Dock {
         let n = self.app_count as f32;
         let wanted = px(n * SLOT + (n - 1.0).max(0.0) * SLOT_GAP + 2.0 * PAD);
         let room_left = launcher_x + launcher_w + px(12.0);
-        // Leave room for the island, which sits left of the clock pod.
-        let room_right = status_x - px(12.0 + 250.0 + 12.0);
+        // Leave room for the island, which sits left of the clock pod, at its widest
+        // (an alert), so a new alert never lands on top of the apps.
+        let room_right = status_x - px(crate::island::GAP + crate::island::ALERT.0 + 12.0);
         let apps_w = wanted.min(room_right - room_left).max(1);
         let apps_x = (r.left + (r.right - r.left - apps_w) / 2).clamp(room_left, (room_right - apps_w).max(room_left));
 

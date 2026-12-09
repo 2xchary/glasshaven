@@ -863,22 +863,24 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let battery_h = if d.battery.is_some() { 30.0 + 14.0 } else { 0.0 };
     let tiles_h = 50.0;
     let tiles_y = h - PAD_Y - battery_h - tiles_h;
-    let ring_area = tiles_y - 12.0 - y0;
+    let ring_area = tiles_y - 14.0 - y0;
 
     let cell = inner / gauges.len() as f32;
-    let below = 8.0 + 16.0 + 14.0; // gap, name, detail line
-    let radius = (cell / 2.0 - 10.0).min((ring_area - below) / 2.0).min(42.0).max(18.0);
-    let block = radius * 2.0 + below;
-    let cy = y0 + ((ring_area - block) / 2.0).max(0.0) + radius;
+    // The ring's stroke sticks out past its radius, so leave room for half of it above and below.
+    let edge = 4.0;
+    let below = edge + 6.0 + 16.0 + 2.0 + 14.0; // stroke, gap, name, gap, detail line
+    let radius = (cell / 2.0 - 12.0).min((ring_area - edge - below) / 2.0).min(40.0).max(18.0);
+    let block = edge + radius * 2.0 + below;
+    let cy = y0 + ((ring_area - block) / 2.0).max(0.0) + edge + radius;
     let gb = |tenths: u16| format!("{}.{}", tenths / 10, tenths % 10);
     for (i, (label, pct, color)) in gauges.iter().enumerate() {
         let cx = PAD_X + cell * (i as f32 + 0.5);
         let stroke = (radius * 0.17).clamp(6.0, 8.0);
         p.arc(cx, cy, radius, 1.0, white(0.15), stroke);
         p.arc(cx, cy, radius, *pct as f32 / 100.0, c(*color, 1.0), stroke);
-        let big = (radius * 0.5).clamp(15.0, 21.0);
+        let big = (radius * 0.42).clamp(12.0, 18.0);
         p.text(&format!("{pct}%"), rect(cx - radius, cy - big * 0.8, radius * 2.0, big * 1.6), big, 600, 0, white(1.0));
-        p.text(label, rect(cx - cell / 2.0, cy + radius + 8.0, cell, 16.0), 12.0, 600, 0, white(0.92));
+        p.text(label, rect(cx - cell / 2.0, cy + radius + edge + 6.0, cell, 16.0), 12.0, 600, 0, white(0.92));
         let detail = match *label {
             "CPU" if s.cores > 0 => format!("{} cores", s.cores),
             "RAM" if s.ram_total > 0 => format!("{} / {} GB", gb(s.ram_used), gb(s.ram_total)),
@@ -886,7 +888,7 @@ fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
             "Disk" if s.disk_total > 0 => format!("{} GB free", s.disk_free),
             _ => String::new(),
         };
-        p.text(&detail, rect(cx - cell / 2.0, cy + radius + 24.0, cell, 14.0), 10.5, 400, 0, white(0.65));
+        p.text(&detail, rect(cx - cell / 2.0, cy + radius + edge + 24.0, cell, 14.0), 10.5, 400, 0, white(0.65));
     }
 
     // Tiles: how long the laptop has been on, when it started, what's running.
