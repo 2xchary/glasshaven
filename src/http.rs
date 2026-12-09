@@ -1,0 +1,84 @@
+//! A tiny HTTPS GET using Windows' own WinHTTP, so no extra network or TLS
+//! libraries are needed.
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+};
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// GETs https://{host}{path} and returns the body as text.
+pub fn get(host: &str, path: &str) -> Option<String> {
+    unsafe {
+        let session = WinHttpOpen(w!("Homebase/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
+        let host_w = wide(host);
+        let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), 443, 0);
+        let result = (|| {
+            if connect.is_null() {
+                return None;
+            }
+            let path_w = wide(path);
+            let request = WinHttpOpenRequest(
+                connect,
+                w!("GET"),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
+            );
+            if request.is_null() {
+                return None;
+            }
+            let body = (|| {
+                WinHttpSendRequest(request, None, None, 0, 0, 0).ok()?;
+                WinHttpReceiveResponse(request, std::ptr::null_mut()).ok()?;
+                let mut out = Vec::new();
+                loop {
+                    let mut available = 0u32;
+                    WinHttpQueryDataAvailable(request, &mut available).ok()?;
+                    if available == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; available as usize];
+                    let mut read = 0u32;
+                    WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, available, &mut read).ok()?;
+                    out.extend_from_slice(&chunk[..read as usize]);
+                    if out.len() > 2_000_000 {
+                        return None;
+                    }
+                }
+                String::from_utf8(out).ok()
+            })();
+            let _ = WinHttpCloseHandle(request);
+            body
+        })();
+        if !connect.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+        }
+        let _ = WinHttpCloseHandle(session);
+        result
+    }
+}
+
+/// Makes text safe to put in a URL query (for the city name).
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

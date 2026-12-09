@@ -1,0 +1,129 @@
+# Homebase
+
+A replacement taskbar (dock) for Windows, written in Rust. Part of the
+Dynamic Homebase project: dock, home-screen cards, Win key launcher, island.
+
+## What works now
+
+- A glass dock on every monitor, with blurred see-through acrylic and a light violet tint.
+- The Windows taskbar is hidden and stays hidden. Its screen strip is handed
+  to the dock (by turning on auto-hide; your own setting is saved and put back).
+- Open apps, grouped by program, with a dot under each and a pill under the one in front.
+  - Click an app: brings it up, or minimizes it if it is already in front.
+  - Click an app with several windows: cycles through them.
+- The ^ button brings up the real Windows taskbar with the tray icons focused (Win+B).
+  Clicking anywhere else puts it away again.
+- Battery and clock. The clock updates once a minute; nothing redraws in between.
+- The launcher button opens the Windows Start menu for now. Homebase's own launcher comes later.
+
+### Built but not tested yet
+
+- Clicking app icons with a real mouse: bring up, minimize and cycle windows.
+- Hiding the dock for full-screen games and videos.
+- Explorer restarting while the dock runs.
+- More than one monitor. Only a single screen was available. Each monitor should get
+  its own dock showing the apps on that monitor.
+
+Memory: about 12 MB private (about 32 MB working set, most of it shared Windows DLLs).
+It is drawn on the CPU on purpose: GPU drawing made the Intel driver load and cost about 100 MB.
+
+## Commands
+
+```powershell
+cargo build --release
+.\target\release\homebase.exe            # start the dock
+.\target\release\homebase.exe --quit     # stop it (puts the taskbar back)
+.\target\release\homebase.exe --restore  # put the Windows taskbar back, no matter what
+```
+
+## If the Windows taskbar ever stays hidden
+
+1. Run `homebase --restore`, or
+2. press Ctrl+Alt+Shift+Q (works while Homebase is running), or
+3. open Task Manager (Ctrl+Shift+Esc), find "Windows Explorer" and choose Restart.
+   If auto-hide stays on after that, run `homebase --restore` once.
+
+## Build notes
+
+- The `windows` crate is pinned to 0.58. Newer versions need `dlltool` and an
+  assembler for the GNU toolchain, which this PC does not have. 0.58 ships its import
+  libraries prebuilt.
+
+## Home screen cards
+
+Nine glass cards sit on the desktop (main monitor) in place of the desktop icons:
+Calendar, Desktop, Clock + weather, Today, Habits + water, System, Games, Now playing, GitHub.
+The desktop icons come back when Homebase quits.
+
+- Weather: put your city in `%APPDATA%\Homebase\config.json` (`"city": "Town, State"`, optional `"other_city"` shown smaller underneath, `"units": "fahrenheit"` or `"celsius"`).
+  Clicking the weather line opens that file. It is picked up within 10 seconds, no restart needed.
+- To-dos, habits and water are saved in `%APPDATA%\Homebase\data.json`.
+- Games come from the installed Steam library; Spin picks one, clicking a cover launches it.
+- Now playing shows whatever Windows media controls report (Spotify, browser, ...), with previous/play/next.
+- Google Calendar, Canvas and GitHub are placeholders until they are connected.
+
+## Launcher (Win key)
+
+Tapping Win on its own opens Homebase's launcher instead of Start (so does the dock's launcher button).
+Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc still opens the real Start.
+
+- Type right away to search apps (Store apps too), folders and recent files. Arrows move, Enter opens, Esc closes.
+- Pinned apps: right-click an app (in the grid or in search results) to pin or unpin it. Saved in `data.json`.
+- Power: Sleep turns the screen off (this laptop uses Modern Standby). Restart and Shut down need a second
+  click within 4 seconds. Lock locks right away.
+
+## Dock
+
+- Left: launcher button and a Search pill (both open the launcher). Middle: running apps. Right: the button
+  for the old taskbar, the ^ tray peek, Wi-Fi, volume, battery (amber dot = restart needed), clock.
+- Glass is a light blur with a thin violet wash, so the wallpaper shows through. The home cards and the island
+  use the same glass.
+- The dock hides only while the window in front really fills the screen (games, videos).
+- Game mode: while a full-screen game is in front (also exclusive full screen at its own resolution), the dock and
+  island hide and Homebase stands completely still. Nothing is rebuilt or moved, no alerts pop up, and Win goes to
+  Windows instead of the launcher. It ends 2.5 seconds after nothing full-screen is in front, then catches up on
+  anything it held back. If the screen mode changes 3 times within 10 seconds for any reason, Homebase also hides
+  and waits until the changes stop for 4 seconds. If a game ever still misbehaves, Ctrl+Alt+Shift+Q quits Homebase.
+- Right-click an app in the dock to close it (all its windows if it has several). Apps can still ask to save first.
+  Apps running as administrator ignore this; close those from the app itself.
+- Buttons and cards fade in a highlight on hover and darken when pressed. Animations only run while something moves;
+  a window keeps its drawing surface while it animates and lets it go a few seconds after.
+- App and file icons are fetched at the exact pixel size they are drawn at, so they stay sharp at any scaling.
+- While music plays, little equalizer bars move on the Now playing card and the island.
+- Homebase windows ignore "minimize all" (Win+D / Win+M), so cards never end up as title bars at the bottom.
+
+## Old taskbar on demand
+
+The little screen button on the right of the dock swaps the dock for the normal Windows taskbar (and the Win
+key goes back to the real Start). A floating "Back to Homebase dock" button appears; click it to return.
+
+## Dynamic island
+
+Replaces the old Island app. A small pill in the dock row, just left of the clock. It shows only while a window
+hides the cards (maximized, or covering most of the screen); it hides with the dock for full-screen apps, and sits
+at the top centre while the old taskbar is up. It skips what the dock already shows (time, battery) and shows
+what you can't see: the song (with moving equalizer bars), Claude's status, or the weather and open to-dos.
+Rest the mouse on it for a moment to open the sheet, which grows upward:
+
+- Claude Code: how many sessions are working or waiting for you.
+- Music with previous / play-pause / next, volume (click the speaker to mute, click a step to set the level).
+- CPU, GPU and RAM bars.
+- From the hidden cards: weather, open to-dos, water and habits for today.
+- Alerts pop up on their own for 5 seconds: charger plugged/unplugged, battery 20/10/5 %, CPU or RAM at 90 %+
+  for 30 seconds (at most once per 10 minutes), and a Claude session finishing or needing you.
+
+The old island no longer starts at sign-in. Its startup entry is saved in
+`%APPDATA%\Homebase\old-island-startup.txt` with the command to put it back. Running `Start with Windows.cmd`
+in the old Island folder would also bring it back.
+
+Memory: about 21 MB private when idle, about 30 MB while animating (what Task Manager shows), well under the
+100 MB budget.
+
+## Starts at sign-in
+
+Homebase starts when you sign in from the `Homebase` value in
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"...\target\release\homebase.exe"`). It has no console
+window; to see its messages, redirect them: `homebase > log.txt`.
+It runs the exe in `target\release`, so quit it (`homebase --quit`) before rebuilding.
+To turn autostart off:
+`Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Homebase`

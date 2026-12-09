@@ -1,0 +1,571 @@
+//! What each home-screen card shows, and what clicking on it does.
+
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::Graphics::Imaging::IWICBitmap;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
+
+use crate::desktop_items::{DesktopItem, ItemKind};
+use crate::gfx::rgba;
+use crate::home::{rect, Painter};
+use crate::steam::Game;
+use crate::store::Store;
+use crate::sysmon::SysStats;
+use crate::weather::{self, WeatherState};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CardKind {
+    Calendar,
+    Desktop,
+    Clock,
+    Today,
+    Habits,
+    System,
+    Games,
+    NowPlaying,
+    GitHub,
+}
+
+impl CardKind {
+    pub const ALL: [CardKind; 9] = [
+        CardKind::Calendar,
+        CardKind::Desktop,
+        CardKind::Clock,
+        CardKind::Today,
+        CardKind::Habits,
+        CardKind::System,
+        CardKind::Games,
+        CardKind::NowPlaying,
+        CardKind::GitHub,
+    ];
+
+    /// Cards you type into need to be able to take keyboard focus.
+    pub fn takes_keyboard(self) -> bool {
+        matches!(self, CardKind::Today)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Open(String),
+    OpenDesktopFolder,
+    OpenSettings,
+    PlayGame(String),
+    Spin,
+    ToggleTask(usize),
+    ClearDone,
+    StartTyping,
+    ToggleHabit(usize),
+    SetWater(u32),
+    /// Launcher power buttons: 0 sleep, 1 restart, 2 shut down, 3 lock.
+    Power(u8),
+    /// Music: 0 play/pause, 1 next, 2 previous.
+    Media(u8),
+    SetVolume(u8),
+    ToggleMute,
+}
+
+pub struct HomeData {
+    pub now: SYSTEMTIME,
+    pub weather: WeatherState,
+    pub sys: SysStats,
+    pub battery: Option<(u8, bool)>,
+    pub desktop: Vec<DesktopItem>,
+    pub store: Store,
+    pub games: Vec<Game>,
+    pub picked_game: Option<usize>,
+    pub games_shown: usize,
+    pub typing: bool,
+    pub input: String,
+    pub media: Option<crate::media::NowPlaying>,
+    covers: HashMap<String, Option<IWICBitmap>>,
+}
+
+impl HomeData {
+    pub fn new() -> Self {
+        HomeData {
+            now: unsafe { GetLocalTime() },
+            weather: WeatherState::Loading,
+            sys: SysStats::default(),
+            battery: None,
+            desktop: Vec::new(),
+            store: Store::load(),
+            games: Vec::new(),
+            picked_game: None,
+            games_shown: 0,
+            typing: false,
+            input: String::new(),
+            media: None,
+            covers: HashMap::new(),
+        }
+    }
+}
+
+pub fn white(a: f32) -> D2D1_COLOR_F {
+    rgba(255, 255, 255, a)
+}
+const BLUE: (u8, u8, u8) = (124, 196, 255);
+const ORANGE: (u8, u8, u8) = (255, 184, 107);
+const GREEN: (u8, u8, u8) = (139, 224, 164);
+const VIOLET: (u8, u8, u8) = (185, 164, 255);
+fn c((r, g, b): (u8, u8, u8), a: f32) -> D2D1_COLOR_F {
+    rgba(r, g, b, a)
+}
+
+const PAD_X: f32 = 18.0;
+const PAD_Y: f32 = 16.0;
+
+pub const DAYS_LONG: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+pub const MONTHS_LONG: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+    "December",
+];
+
+/// A date `offset` days from today, as "YYYY-MM-DD".
+pub fn date_key(today: SYSTEMTIME, offset: i64) -> String {
+    unsafe {
+        let mut ft = FILETIME::default();
+        let mut midnight = today;
+        midnight.wHour = 12; // noon: safe from daylight-saving edges
+        midnight.wMinute = 0;
+        midnight.wSecond = 0;
+        midnight.wMilliseconds = 0;
+        if SystemTimeToFileTime(&midnight, &mut ft).is_err() {
+            return String::new();
+        }
+        let ticks = ((ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64) as i64 + offset * 864_000_000_000;
+        let ft2 = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&ft2, &mut st).is_err() {
+            return String::new();
+        }
+        format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+    }
+}
+
+/// Small uppercase title, optional note under it. Returns where content starts.
+fn header(p: &mut Painter, w: f32, title: &str, note: &str) -> f32 {
+    p.text(&title.to_uppercase(), rect(PAD_X, PAD_Y, w - 2.0 * PAD_X, 16.0), 11.5, 600, -1, white(0.95));
+    if note.is_empty() {
+        return PAD_Y + 26.0;
+    }
+    p.text(note, rect(PAD_X, PAD_Y + 16.0, w - 2.0 * PAD_X, 16.0), 11.0, 400, -1, white(0.72));
+    PAD_Y + 42.0
+}
+
+/// A small pill button with text; returns its rectangle.
+fn button(p: &mut Painter, x: f32, y: f32, w: f32, label: &str, action: Action) {
+    let r = rect(x, y, w, 28.0);
+    p.fill(r, 9.0, white(0.12));
+    p.outline(r, 9.0, white(0.2), 1.0);
+    p.text(label, r, 12.0, 500, 0, white(1.0));
+    p.hit(r, action);
+}
+
+pub fn draw(kind: CardKind, p: &mut Painter, (w, h): (f32, f32), d: &mut HomeData) {
+    match kind {
+        CardKind::Clock => clock(p, w, h, d),
+        CardKind::Calendar => calendar(p, w, h, d),
+        CardKind::Desktop => desktop(p, w, h, d),
+        CardKind::Today => today(p, w, h, d),
+        CardKind::Habits => habits(p, w, h, d),
+        CardKind::System => system(p, w, h, d),
+        CardKind::Games => games(p, w, h, d),
+        CardKind::NowPlaying => now_playing(p, w, h, d),
+        CardKind::GitHub => {
+            let y = header(p, w, "GitHub", "Not connected yet");
+            p.text("Pull requests, checks and reviews will show here.", rect(PAD_X, y + 8.0, w - 2.0 * PAD_X, 18.0), 12.0, 400, -1, white(0.75));
+        }
+    }
+}
+
+fn now_playing(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let Some(m) = d.media.clone() else {
+        let y = header(p, w, "Now playing", "Nothing playing right now");
+        p.text("Play something in any app and it shows here.", rect(PAD_X, y + 8.0, w - 2.0 * PAD_X, 18.0), 12.0, 400, -1, white(0.7));
+        return;
+    };
+    let y = header(p, w, "Now playing", &m.app);
+    if m.playing {
+        crate::home::eq_bars(p, w - PAD_X - 18.0, PAD_Y + 16.0, 14.0, white(0.9));
+    }
+    p.text(&m.title, rect(PAD_X, y + 6.0, w - 2.0 * PAD_X, 22.0), 16.0, 600, -1, white(1.0));
+    p.text(&m.artist, rect(PAD_X, y + 30.0, w - 2.0 * PAD_X, 18.0), 12.5, 400, -1, white(0.75));
+    let labels = ["Previous", if m.playing { "Pause" } else { "Play" }, "Next"];
+    let acts = [Action::Media(2), Action::Media(0), Action::Media(1)];
+    let bw = ((w - 2.0 * PAD_X) - 16.0) / 3.0;
+    let by = (h - PAD_Y - 30.0).max(y + 58.0);
+    for i in 0..3 {
+        button(p, PAD_X + i as f32 * (bw + 8.0), by, bw, labels[i], acts[i].clone());
+    }
+}
+
+fn clock(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let t = d.now;
+    let hour12 = match t.wHour % 12 {
+        0 => 12,
+        x => x,
+    };
+    let time = format!("{hour12}:{:02}", t.wMinute);
+    p.text(&time, rect(PAD_X, PAD_Y - 4.0, w - 2.0 * PAD_X, 56.0), 46.0, 600, -1, white(1.0));
+    let digits_w = time.chars().map(|c| if c == ':' { 12.0 } else { 26.0 }).sum::<f32>();
+    p.text(if t.wHour < 12 { "AM" } else { "PM" }, rect(PAD_X + digits_w + 6.0, PAD_Y + 16.0, 60.0, 30.0), 20.0, 500, -1, white(0.95));
+    let date = format!("{}, {} {}", DAYS_LONG[t.wDayOfWeek as usize % 7], MONTHS_LONG[(t.wMonth as usize + 11) % 12], t.wDay);
+    p.text(&date, rect(PAD_X, PAD_Y + 52.0, w - 2.0 * PAD_X, 18.0), 13.0, 400, -1, white(0.85));
+
+    let line_y = PAD_Y + 82.0;
+    p.line(PAD_X, line_y, w - PAD_X, line_y, white(0.14), 1.0);
+    let y = line_y + 12.0;
+    let rest = rect(PAD_X, y, w - 2.0 * PAD_X, h - y - PAD_Y);
+    match &d.weather {
+        WeatherState::NoCity => {
+            p.text("Weather: add your city", rect(PAD_X, y, w - 2.0 * PAD_X, 20.0), 13.0, 600, -1, white(1.0));
+            p.text("Click to open settings", rect(PAD_X, y + 20.0, w - 2.0 * PAD_X, 18.0), 12.0, 400, -1, white(0.75));
+            p.hit(rest, Action::OpenSettings);
+        }
+        WeatherState::Loading => p.text("Getting the weather…", rect(PAD_X, y, w - 2.0 * PAD_X, 20.0), 12.0, 400, -1, white(0.75)),
+        WeatherState::Failed => {
+            p.text("Weather unavailable", rect(PAD_X, y, w - 2.0 * PAD_X, 20.0), 13.0, 600, -1, white(0.9));
+            p.text("No internet, or the city wasn't found", rect(PAD_X, y + 20.0, w - 2.0 * PAD_X, 18.0), 11.5, 400, -1, white(0.7));
+            p.hit(rest, Action::OpenSettings);
+        }
+        WeatherState::Ready(wx, second) => {
+            weather_icon(p, PAD_X + 18.0, y + 22.0, wx.code, wx.is_day);
+            p.text(&format!("{:.0}°", wx.temp), rect(PAD_X + 46.0, y, 90.0, 42.0), 32.0, 600, -1, white(1.0));
+            let desc = weather::describe(wx.code);
+            p.text(desc, rect(PAD_X + 130.0, y + 2.0, w - PAD_X - 130.0 - PAD_X, 18.0), 12.5, 600, -1, white(0.95));
+            p.text(&format!("H {:.0}°  L {:.0}°", wx.high, wx.low), rect(PAD_X + 130.0, y + 20.0, w - 2.0 * PAD_X - 130.0, 18.0), 12.0, 400, -1, white(0.8));
+            p.text(&wx.place, rect(PAD_X, y + 46.0, w - 2.0 * PAD_X, 16.0), 11.5, 400, -1, white(0.72));
+            if let Some(o) = second {
+                let y2 = y + 68.0;
+                p.text(&o.place, rect(PAD_X, y2, w * 0.45, 18.0), 12.5, 600, -1, white(0.92));
+                let line = format!("{:.0}°  {}  ·  H {:.0}° L {:.0}°", o.temp, weather::describe(o.code), o.high, o.low);
+                p.text(&line, rect(w * 0.42, y2, w * 0.58 - PAD_X, 18.0), 12.0, 400, 1, white(0.8));
+            }
+        }
+    }
+}
+
+/// Moon at night, sun for clear days, a cloud otherwise.
+fn weather_icon(p: &mut Painter, cx: f32, cy: f32, code: i64, is_day: bool) {
+    if code <= 1 {
+        if is_day {
+            p.dot(cx, cy, 9.0, c(ORANGE, 1.0));
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                p.line(cx + 12.5 * a.cos(), cy + 12.5 * a.sin(), cx + 16.0 * a.cos(), cy + 16.0 * a.sin(), c(ORANGE, 1.0), 2.0);
+            }
+        } else {
+            p.dot(cx, cy, 12.0, white(0.95));
+            p.dot(cx + 6.0, cy - 5.0, 10.5, rgba(40, 34, 70, 1.0));
+        }
+    } else {
+        p.dot(cx - 6.0, cy + 2.0, 7.5, white(0.9));
+        p.dot(cx + 2.0, cy - 3.0, 9.5, white(0.9));
+        p.dot(cx + 9.0, cy + 3.0, 6.5, white(0.9));
+        p.fill(rect(cx - 13.0, cy + 2.0, 28.0, 7.5), 3.5, white(0.9));
+    }
+}
+
+fn days_in_month(year: u16, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let t = d.now;
+    let y0 = header(p, w, "Calendar", "");
+    p.text(&format!("{} {}", MONTHS_LONG[(t.wMonth as usize + 11) % 12], t.wYear), rect(PAD_X, y0 - 4.0, w - 2.0 * PAD_X, 24.0), 18.0, 600, -1, white(1.0));
+    let grid_y = y0 + 28.0;
+    let cell = (w - 2.0 * PAD_X) / 7.0;
+    for (i, l) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
+        p.text(l, rect(PAD_X + i as f32 * cell, grid_y, cell, 18.0), 11.5, 500, 0, white(0.72));
+    }
+    let first_dow = ((t.wDayOfWeek as i32 - (t.wDay as i32 - 1)) % 7 + 7) % 7;
+    let n = days_in_month(t.wYear, t.wMonth) as i32;
+    let prev_n = days_in_month(if t.wMonth == 1 { t.wYear - 1 } else { t.wYear }, if t.wMonth == 1 { 12 } else { t.wMonth - 1 }) as i32;
+    let rows = ((first_dow + n) as f32 / 7.0).ceil() as i32;
+    let row_h = 28.0;
+    for i in 0..rows * 7 {
+        let day = i - first_dow + 1;
+        let (label, alpha) = if day < 1 {
+            (prev_n + day, 0.35)
+        } else if day > n {
+            (day - n, 0.35)
+        } else {
+            (day, 0.95)
+        };
+        let cx = PAD_X + (i % 7) as f32 * cell;
+        let cy = grid_y + 22.0 + (i / 7) as f32 * row_h;
+        if day == t.wDay as i32 {
+            p.dot(cx + cell / 2.0, cy + 12.0, 12.0, white(1.0));
+            p.text(&label.to_string(), rect(cx, cy, cell, 24.0), 12.5, 700, 0, rgba(29, 20, 64, 1.0));
+        } else {
+            p.text(&label.to_string(), rect(cx, cy, cell, 24.0), 12.5, 400, 0, white(alpha));
+        }
+    }
+    let y = grid_y + 22.0 + rows as f32 * row_h + 10.0;
+    if y + 70.0 < h {
+        p.line(PAD_X, y, w - PAD_X, y, white(0.14), 1.0);
+        p.text("UP NEXT", rect(PAD_X, y + 12.0, w - 2.0 * PAD_X, 16.0), 11.5, 600, -1, white(0.9));
+        p.dot(PAD_X + 4.0, y + 44.0, 4.0, c(BLUE, 1.0));
+        p.text("Google Calendar: not connected yet", rect(PAD_X + 16.0, y + 34.0, w - 2.0 * PAD_X - 16.0, 20.0), 12.0, 400, -1, white(0.8));
+        p.dot(PAD_X + 4.0, y + 68.0, 4.0, c(ORANGE, 1.0));
+        p.text("Canvas homework: not connected yet", rect(PAD_X + 16.0, y + 58.0, w - 2.0 * PAD_X - 16.0, 20.0), 12.0, 400, -1, white(0.8));
+    }
+}
+
+fn desktop(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let y0 = header(p, w, "Desktop", "");
+    p.text("Everything on your desktop, sorted for you", rect(w * 0.35, PAD_Y, w * 0.65 - PAD_X, 16.0), 11.0, 400, 1, white(0.72));
+    let inner_w = w - 2.0 * PAD_X;
+    // A column with nothing in it gives its room to the apps.
+    let has_folders = d.desktop.iter().any(|i| i.kind == ItemKind::Folder);
+    let has_files = d.desktop.iter().any(|i| i.kind == ItemKind::File);
+    let folders_w = if has_folders { inner_w * 0.24 } else { 0.0 };
+    let files_w = if has_files { inner_w * 0.27 } else { 0.0 };
+    let gaps = 20.0 * (has_folders as u8 + has_files as u8) as f32;
+    let apps_w = inner_w - folders_w - files_w - gaps;
+    let col_x = [
+        PAD_X,
+        PAD_X + apps_w + 20.0,
+        PAD_X + apps_w + folders_w + if has_folders { 40.0 } else { 20.0 },
+    ];
+    for (label, x, shown) in [("Apps", col_x[0], true), ("Folders", col_x[1], has_folders), ("Files", col_x[2], has_files)] {
+        if !shown {
+            continue;
+        }
+        p.text(label, rect(x, y0 - 4.0, 120.0, 16.0), 11.0, 400, -1, white(0.75));
+        if x > PAD_X {
+            p.line(x - 10.0, y0, x - 10.0, h - PAD_Y - 20.0, white(0.14), 1.0);
+        }
+    }
+    let top = y0 + 16.0;
+    let avail_h = h - top - PAD_Y - 18.0;
+    let tile_h = 58.0;
+    let rows = (avail_h / tile_h).floor().max(1.0) as usize;
+    let mut hidden = 0usize;
+
+    // Apps and folders: icon tiles.
+    for (kind, x, cw) in [(ItemKind::App, col_x[0], apps_w), (ItemKind::Folder, col_x[1], folders_w)] {
+        if cw <= 0.0 {
+            continue;
+        }
+        let per_row = ((cw / 66.0).floor() as usize).max(1);
+        let tile_w = cw / per_row as f32;
+        let items: Vec<DesktopItem> = d.desktop.iter().filter(|i| i.kind == kind).cloned().collect();
+        let fits = per_row * rows;
+        hidden += items.len().saturating_sub(fits);
+        for (n, item) in items.iter().take(fits).enumerate() {
+            let tx = x + (n % per_row) as f32 * tile_w;
+            let ty = top + (n / per_row) as f32 * tile_h;
+            let icon = rect(tx + (tile_w - 34.0) / 2.0, ty + 2.0, 34.0, 34.0);
+            if !p.icon(&item.path, icon) {
+                p.fill(icon, 8.0, white(0.18));
+            }
+            p.text(&item.name, rect(tx + 2.0, ty + 38.0, tile_w - 4.0, 16.0), 11.0, 400, 0, white(0.95));
+            p.hit(rect(tx, ty, tile_w, tile_h), Action::Open(item.path.clone()));
+        }
+    }
+    // Files: a list.
+    let files: Vec<DesktopItem> = d.desktop.iter().filter(|i| i.kind == ItemKind::File).cloned().collect();
+    let line_h = 24.0;
+    let fits = ((avail_h / line_h).floor() as usize).max(1);
+    hidden += files.len().saturating_sub(fits);
+    for (n, item) in files.iter().take(fits).enumerate() {
+        let ty = top + n as f32 * line_h;
+        let icon = rect(col_x[2], ty + 3.0, 18.0, 18.0);
+        if !p.icon(&item.path, icon) {
+            p.outline(icon, 3.0, white(0.6), 1.2);
+        }
+        p.text(&item.name, rect(col_x[2] + 26.0, ty, files_w - 26.0, line_h), 12.0, 400, -1, white(0.95));
+        p.hit(rect(col_x[2], ty, files_w, line_h), Action::Open(item.path.clone()));
+    }
+    if d.desktop.is_empty() {
+        p.text("Your desktop is empty", rect(PAD_X, top + 20.0, inner_w, 20.0), 12.0, 400, -1, white(0.7));
+    }
+    let more = if hidden > 0 { format!("{hidden} more · Open desktop folder") } else { "Open desktop folder".into() };
+    let r = rect(w - PAD_X - 220.0, h - PAD_Y - 16.0, 220.0, 16.0);
+    p.text(&more, r, 11.0, 500, 1, white(0.8));
+    p.hit(r, Action::OpenDesktopFolder);
+}
+
+fn today(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let y0 = header(p, w, "Today", "One-time tasks · done once, gone");
+    let plus = rect(w - PAD_X - 30.0, PAD_Y, 30.0, 30.0);
+    p.fill(plus, 9.0, white(0.1));
+    p.outline(plus, 9.0, white(0.2), 1.0);
+    p.line(plus.left + 15.0, plus.top + 9.0, plus.left + 15.0, plus.top + 21.0, white(1.0), 1.8);
+    p.line(plus.left + 9.0, plus.top + 15.0, plus.left + 21.0, plus.top + 15.0, white(1.0), 1.8);
+    p.hit(plus, Action::StartTyping);
+
+    let row_h = 24.0;
+    let mut y = y0;
+    let footer_y = h - PAD_Y - 16.0;
+    if d.typing {
+        let r = rect(PAD_X, y, w - 2.0 * PAD_X, 26.0);
+        p.fill(r, 7.0, white(0.12));
+        p.outline(r, 7.0, c(ORANGE, 0.8), 1.2);
+        let shown = if d.input.is_empty() { "Type a task, then press Enter".to_string() } else { format!("{}|", d.input) };
+        p.text(&shown, rect(PAD_X + 9.0, y, w - 2.0 * PAD_X - 18.0, 26.0), 12.5, 400, -1, white(if d.input.is_empty() { 0.6 } else { 1.0 }));
+        y += 32.0;
+    }
+    let open = d.store.tasks.iter().filter(|t| !t.done).count();
+    if d.store.tasks.is_empty() && !d.typing {
+        p.text("Nothing yet. Click + to add a task.", rect(PAD_X, y, w - 2.0 * PAD_X, 20.0), 12.0, 400, -1, white(0.7));
+    }
+    for (i, task) in d.store.tasks.iter().enumerate() {
+        if y + row_h > footer_y - 4.0 {
+            break;
+        }
+        let bx = rect(PAD_X, y + 4.0, 16.0, 16.0);
+        if task.done {
+            p.fill(bx, 4.0, c(ORANGE, 0.9));
+            p.line(bx.left + 3.5, bx.top + 8.5, bx.left + 7.0, bx.top + 12.0, rgba(29, 20, 64, 1.0), 2.0);
+            p.line(bx.left + 7.0, bx.top + 12.0, bx.left + 13.0, bx.top + 4.5, rgba(29, 20, 64, 1.0), 2.0);
+        } else {
+            p.outline(bx, 4.0, white(0.75), 1.4);
+        }
+        let tr = rect(PAD_X + 26.0, y, w - 2.0 * PAD_X - 26.0, row_h);
+        p.text(&task.text, tr, 13.0, 400, -1, white(if task.done { 0.5 } else { 1.0 }));
+        if task.done {
+            p.line(tr.left, y + row_h / 2.0, tr.left + (task.text.chars().count() as f32 * 6.6).min(tr.right - tr.left), y + row_h / 2.0, white(0.5), 1.0);
+        }
+        p.hit(rect(PAD_X, y, w - 2.0 * PAD_X, row_h), Action::ToggleTask(i));
+        y += row_h;
+    }
+    p.text(&format!("{open} open"), rect(PAD_X, footer_y, 100.0, 16.0), 11.0, 400, -1, white(0.8));
+    if d.store.tasks.iter().any(|t| t.done) {
+        let r = rect(w - PAD_X - 90.0, footer_y, 90.0, 16.0);
+        p.text("Clear done", r, 11.0, 500, 1, white(0.85));
+        p.hit(r, Action::ClearDone);
+    }
+}
+
+fn streak(done: &[String], now: SYSTEMTIME) -> u32 {
+    let mut n = 0;
+    // A streak still counts today if today isn't checked yet.
+    let start = if done.contains(&date_key(now, 0)) { 0 } else { -1 };
+    let mut off = start;
+    while done.contains(&date_key(now, off)) {
+        n += 1;
+        off -= 1;
+    }
+    n
+}
+
+fn habits(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let y0 = header(p, w, "Habits", "Repeats every day · click to check off today");
+    let now = d.now;
+    let row_h = 22.0;
+    let week: Vec<String> = (0..7).rev().map(|o| date_key(now, -o)).collect();
+    let water_y = h - PAD_Y - 48.0;
+    let mut y = y0;
+    for (i, habit) in d.store.habits.iter().enumerate() {
+        if y + row_h > water_y - 8.0 {
+            break;
+        }
+        p.text(&habit.name, rect(PAD_X, y, 70.0, row_h), 13.0, 400, -1, white(1.0));
+        for (j, day) in week.iter().enumerate() {
+            let done = habit.done.contains(day);
+            let sq = rect(PAD_X + 76.0 + j as f32 * 18.0, y + 4.0, 14.0, 14.0);
+            p.fill(sq, 4.0, if done { c(GREEN, 1.0) } else { white(0.15) });
+            if j == 6 {
+                p.outline(sq, 4.0, white(0.6), 1.0); // today
+            }
+        }
+        let s = streak(&habit.done, now);
+        p.text(&format!("{s} day{}", if s == 1 { "" } else { "s" }), rect(w - PAD_X - 60.0, y, 60.0, row_h), 11.0, 400, 1, white(0.85));
+        p.hit(rect(PAD_X, y, w - 2.0 * PAD_X, row_h), Action::ToggleHabit(i));
+        y += row_h;
+    }
+    p.line(PAD_X, water_y - 6.0, w - PAD_X, water_y - 6.0, white(0.14), 1.0);
+    let today = date_key(now, 0);
+    let water = d.store.water_today(&today).clone();
+    p.text("Water", rect(PAD_X, water_y, 80.0, 18.0), 13.0, 400, -1, white(1.0));
+    p.text(&format!("{} of {} glasses", water.glasses, water.goal), rect(w - PAD_X - 140.0, water_y, 140.0, 18.0), 11.0, 400, 1, white(0.85));
+    let goal = water.goal.max(1);
+    let gap = 5.0;
+    let bw = (w - 2.0 * PAD_X - gap * (goal - 1) as f32) / goal as f32;
+    for i in 0..goal {
+        let r = rect(PAD_X + i as f32 * (bw + gap), water_y + 24.0, bw, 20.0);
+        p.fill(r, 5.0, if i < water.glasses { c(BLUE, 1.0) } else { white(0.15) });
+        p.hit(r, Action::SetWater(i + 1));
+    }
+}
+
+fn system(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let y0 = header(p, w, "System", "");
+    let mut gauges = vec![("CPU", d.sys.cpu, BLUE), ("RAM", d.sys.ram, VIOLET)];
+    if let Some(g) = d.sys.gpu {
+        gauges.push(("GPU", g, ORANGE));
+    }
+    gauges.push(("Disk", d.sys.disk, GREEN));
+    let cell = (w - 2.0 * PAD_X) / gauges.len() as f32;
+    let radius = (cell / 2.0 - 8.0).min(26.0);
+    for (i, (label, pct, color)) in gauges.iter().enumerate() {
+        let cx = PAD_X + cell * (i as f32 + 0.5);
+        let cy = y0 + radius + 4.0;
+        p.arc(cx, cy, radius, 1.0, white(0.15), 6.0);
+        p.arc(cx, cy, radius, *pct as f32 / 100.0, c(*color, 1.0), 6.0);
+        p.text(&pct.to_string(), rect(cx - radius, cy - 12.0, radius * 2.0, 24.0), 15.0, 600, 0, white(1.0));
+        p.text(label, rect(cx - cell / 2.0, cy + radius + 6.0, cell, 16.0), 11.0, 400, 0, white(0.85));
+    }
+    if let Some((pct, charging)) = d.battery {
+        let by = h - PAD_Y - 22.0;
+        p.text(&format!("Battery {pct}%"), rect(PAD_X, by - 4.0, 140.0, 16.0), 12.0, 400, -1, white(1.0));
+        p.text(if charging { "Charging" } else { "On battery" }, rect(w - PAD_X - 120.0, by - 4.0, 120.0, 16.0), 11.0, 400, 1, white(0.8));
+        let bar = rect(PAD_X, by + 16.0, w - 2.0 * PAD_X, 8.0);
+        p.fill(bar, 4.0, white(0.15));
+        p.fill(rect(bar.left, bar.top, (bar.right - bar.left) * pct as f32 / 100.0, 8.0), 4.0, c(GREEN, 1.0));
+    }
+}
+
+fn games(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
+    let y0 = header(p, w, "Games", "Your Steam library, found automatically · click to play");
+    button(p, w - PAD_X - 64.0, PAD_Y, 64.0, "Spin", Action::Spin);
+    if d.games.is_empty() {
+        p.text("No installed Steam games found", rect(PAD_X, y0 + 10.0, w - 2.0 * PAD_X, 20.0), 12.0, 400, -1, white(0.75));
+        return;
+    }
+    let name_h = 18.0;
+    let cover_h = h - y0 - PAD_Y - name_h - 4.0;
+    let cover_w = cover_h * 2.0 / 3.0;
+    let gap = 12.0;
+    let fits = (((w - 2.0 * PAD_X + gap) / (cover_w + gap)).floor() as usize).max(1);
+    let s = p.dpi_scale();
+    for (i, game) in d.games.iter().take(fits).enumerate() {
+        let x = PAD_X + i as f32 * (cover_w + gap);
+        let r = rect(x, y0, cover_w, cover_h);
+        let key = game.appid.clone();
+        let bmp = d
+            .covers
+            .entry(key)
+            .or_insert_with(|| {
+                game.cover
+                    .as_ref()
+                    .and_then(|path| p.gfx.load_image(path, (cover_w * s) as u32, (cover_h * s) as u32))
+            })
+            .clone();
+        match bmp {
+            Some(b) => p.image(&b, r, 1.0),
+            None => {
+                p.fill(r, 10.0, white(0.12));
+                p.text(&game.name, rect(x + 6.0, y0, cover_w - 12.0, cover_h), 11.0, 600, 0, white(0.9));
+            }
+        }
+        if d.picked_game == Some(i) {
+            p.outline(r, 6.0, c(ORANGE, 1.0), 3.0);
+        }
+        p.text(&game.name, rect(x, y0 + cover_h + 4.0, cover_w, name_h), 11.0, 400, -1, white(0.95));
+        p.hit(rect(x, y0, cover_w, cover_h + name_h + 4.0), Action::PlayGame(game.appid.clone()));
+        d.games_shown = i + 1;
+    }
+}
