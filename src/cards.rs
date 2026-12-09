@@ -303,9 +303,10 @@ fn now_playing(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
 
     // Background: the cover itself, washed in its own color so the text stays readable.
     if let Some(b) = &art {
-        p.image_cover(b, card, 8.0, 0.6);
+        p.image_cover(b, card, 8.0, 0.2);
     }
-    p.gradient(card, 8.0, c(accent, 0.38), rgba(14, 8, 30, 0.62));
+    // Kept light so the card stays frosted glass like the others.
+    p.gradient(card, 8.0, c(accent, 0.16), rgba(14, 8, 30, 0.12));
 
     // Header.
     let title = if m.app.is_empty() { "NOW PLAYING".to_string() } else { format!("NOW PLAYING · {}", m.app.to_uppercase()) };
