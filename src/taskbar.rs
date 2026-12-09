@@ -90,6 +90,31 @@ pub fn set_autohide(on: bool) {
     }
 }
 
+static ENFORCING: AtomicBool = AtomicBool::new(false);
+
+/// The watchdog's "auto-hide on, Windows taskbar hidden" check, on a thread of its
+/// own. SHAppBarMessage waits on Explorer with no time limit: run on the main thread,
+/// a busy or hung Explorer froze Glasshaven until Windows closed it, and the old
+/// taskbar was left showing. Only one check runs at a time.
+pub fn enforce_in_background() {
+    if ENFORCING.swap(true, Ordering::SeqCst) {
+        return; // the last one is still waiting on Explorer
+    }
+    std::thread::spawn(|| {
+        if !PEEKING.load(Ordering::SeqCst) {
+            if !autohide_on() {
+                eprintln!("taskbar watchdog: auto-hide was off, turning it back on");
+                set_autohide(true);
+            }
+            if !PEEKING.load(Ordering::SeqCst) && any_visible() {
+                eprintln!("taskbar watchdog: the Windows taskbar was showing, hiding it");
+                hide_all();
+            }
+        }
+        ENFORCING.store(false, Ordering::SeqCst);
+    });
+}
+
 pub fn primary_work_area() -> (RECT, RECT) {
     unsafe {
         let mon = MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY);

@@ -489,14 +489,7 @@ impl App {
             && !self.quick_settings_open
             && !taskbar::PEEKING.load(Ordering::SeqCst)
         {
-            if !taskbar::autohide_on() {
-                eprintln!("taskbar watchdog: auto-hide was off, turning it back on");
-                taskbar::set_autohide(true);
-            }
-            if taskbar::any_visible() {
-                eprintln!("taskbar watchdog: the Windows taskbar was showing, hiding it");
-                taskbar::hide_all();
-            }
+            taskbar::enforce_in_background();
         }
         // The dock's Wi-Fi, volume and battery follow along every 3 seconds.
         if st != self.status {
