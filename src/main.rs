@@ -161,9 +161,9 @@ fn main() {
             unsafe {
                 if let Ok(h) = FindWindowW(w!("HomebaseWindow"), w!("Homebase")) {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    println!("Asked Homebase to quit.");
+                    println!("Asked Glasshaven to quit.");
                 } else {
-                    println!("Homebase is not running.");
+                    println!("Glasshaven is not running.");
                 }
             }
             return;
@@ -173,7 +173,7 @@ fn main() {
     }
     if let Err(e) = run() {
         taskbar::restore();
-        eprintln!("Homebase stopped: {e}");
+        eprintln!("Glasshaven stopped: {e}");
     }
 }
 
@@ -184,7 +184,7 @@ fn run() -> Result<()> {
 
         let _mutex = CreateMutexW(None, true, w!("Local\\HomebaseDockSingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            println!("Homebase is already running.");
+            println!("Glasshaven is already running.");
             return Ok(());
         }
 
@@ -331,7 +331,7 @@ fn run() -> Result<()> {
         SetTimer(controller, TIMER_STEAM, 30 * 60 * 1000, None);
         watch_desktop();
 
-        println!("Homebase dock running. Quit: Ctrl+Alt+Shift+Q (or Ctrl+C here). Recover: homebase --restore");
+        println!("Glasshaven dock running. Quit: Ctrl+Alt+Shift+Q (or Ctrl+C here). Recover: homebase --restore");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -351,7 +351,7 @@ fn run() -> Result<()> {
         home::release_targets();
         status::release();
         windows::Win32::System::Com::CoUninitialize();
-        println!("Homebase stopped; Windows taskbar restored.");
+        println!("Glasshaven stopped; Windows taskbar restored.");
         std::process::exit(0);
     }
 }
@@ -498,7 +498,7 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         if game_in_front(fg) {
             if self.game.is_none() {
-                eprintln!("game mode on: a full-screen app is in front, Homebase stands still");
+                eprintln!("game mode on: a full-screen app is in front, Glasshaven stands still");
                 keyhook::GAME.store(true, Ordering::SeqCst);
                 if let Some(l) = self.launcher.as_mut() {
                     if l.visible {
@@ -2068,7 +2068,7 @@ fn handle_classic(app: &mut App, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option
                         let y = cy + dy * 3.5 - 2.75;
                         p.fill(home::rect(x, y, 5.5, 5.5), 1.4, cards::white(0.95));
                     }
-                    p.text("Back to Homebase dock", home::rect(40.0, 0.0, w - 48.0, h), 13.0, 600, -1, cards::white(1.0));
+                    p.text("Back to Glasshaven dock", home::rect(40.0, 0.0, w - 48.0, h), 13.0, 600, -1, cards::white(1.0));
                 });
             }
             unsafe {

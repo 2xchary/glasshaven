@@ -1,7 +1,8 @@
-# Homebase
+# Glasshaven
 
-A replacement taskbar (dock) for Windows, written in Rust. Part of the
-Dynamic Homebase project: dock, home-screen cards, Win key launcher, island.
+A replacement taskbar (dock) and home screen for Windows, written in Rust: dock, home-screen cards,
+Win key launcher, island. (The program file is still called `homebase.exe`, and its settings live in
+`%APPDATA%\Homebase`.)
 
 ## What works now
 
@@ -14,7 +15,7 @@ Dynamic Homebase project: dock, home-screen cards, Win key launcher, island.
 - The ^ button brings up the real Windows taskbar with the tray icons focused (Win+B).
   Clicking anywhere else puts it away again.
 - Battery and clock. The clock updates once a minute; nothing redraws in between.
-- The launcher button opens the Windows Start menu for now. Homebase's own launcher comes later.
+- The launcher button opens the Windows Start menu for now. Glasshaven's own launcher comes later.
 
 ### Built but not tested yet
 
@@ -39,7 +40,7 @@ cargo build --release
 ## If the Windows taskbar ever stays hidden
 
 1. Run `homebase --restore`, or
-2. press Ctrl+Alt+Shift+Q (works while Homebase is running), or
+2. press Ctrl+Alt+Shift+Q (works while Glasshaven is running), or
 3. open Task Manager (Ctrl+Shift+Esc), find "Windows Explorer" and choose Restart.
    If auto-hide stays on after that, run `homebase --restore` once.
 
@@ -53,7 +54,7 @@ cargo build --release
 
 Nine glass cards sit on the desktop (main monitor) in place of the desktop icons:
 Calendar, Desktop, Clock + weather, Today, Habits + water, System, Games, Now playing, GitHub.
-The desktop icons come back when Homebase quits.
+The desktop icons come back when Glasshaven quits.
 
 - Weather: put your city in `%APPDATA%\Homebase\config.json` (`"city": "Town, State"`, optional `"other_city"` shown smaller underneath, `"units": "fahrenheit"` or `"celsius"`).
   Clicking the weather line opens that file. It is picked up within 10 seconds, no restart needed.
@@ -64,7 +65,7 @@ The desktop icons come back when Homebase quits.
 
 ## Launcher (Win key)
 
-Tapping Win on its own opens Homebase's launcher instead of Start (so does the dock's launcher button).
+Tapping Win on its own opens Glasshaven's launcher instead of Start (so does the dock's launcher button).
 Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc still opens the real Start.
 
 - Type right away to search apps (Store apps too), folders and recent files. Arrows move, Enter opens, Esc closes.
@@ -80,22 +81,22 @@ Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc
   use the same glass.
 - The dock hides only while the window in front really fills the screen (games, videos).
 - Game mode: while a full-screen game is in front (also exclusive full screen at its own resolution), the dock and
-  island hide and Homebase stands completely still. Nothing is rebuilt or moved, no alerts pop up, and Win goes to
+  island hide and Glasshaven stands completely still. Nothing is rebuilt or moved, no alerts pop up, and Win goes to
   Windows instead of the launcher. It ends 2.5 seconds after nothing full-screen is in front, then catches up on
-  anything it held back. If the screen mode changes 3 times within 10 seconds for any reason, Homebase also hides
-  and waits until the changes stop for 4 seconds. If a game ever still misbehaves, Ctrl+Alt+Shift+Q quits Homebase.
+  anything it held back. If the screen mode changes 3 times within 10 seconds for any reason, Glasshaven also hides
+  and waits until the changes stop for 4 seconds. If a game ever still misbehaves, Ctrl+Alt+Shift+Q quits Glasshaven.
 - Right-click an app in the dock to close it (all its windows if it has several). Apps can still ask to save first.
   Apps running as administrator ignore this; close those from the app itself.
 - Buttons and cards fade in a highlight on hover and darken when pressed. Animations only run while something moves;
   a window keeps its drawing surface while it animates and lets it go a few seconds after.
 - App and file icons are fetched at the exact pixel size they are drawn at, so they stay sharp at any scaling.
 - While music plays, little equalizer bars move on the Now playing card and the island.
-- Homebase windows ignore "minimize all" (Win+D / Win+M), so cards never end up as title bars at the bottom.
+- Glasshaven windows ignore "minimize all" (Win+D / Win+M), so cards never end up as title bars at the bottom.
 
 ## Old taskbar on demand
 
 The little screen button on the right of the dock swaps the dock for the normal Windows taskbar (and the Win
-key goes back to the real Start). A floating "Back to Homebase dock" button appears; click it to return.
+key goes back to the real Start). A floating "Back to Glasshaven dock" button appears; click it to return.
 
 ## Dynamic island
 
@@ -121,7 +122,7 @@ Memory: about 21 MB private when idle, about 30 MB while animating (what Task Ma
 
 ## Starts at sign-in
 
-Homebase starts when you sign in from the `Homebase` value in
+Glasshaven starts when you sign in from the `Homebase` value in
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"...\target\release\homebase.exe"`). It has no console
 window; to see its messages, redirect them: `homebase > log.txt`.
 It runs the exe in `target\release`, so quit it (`homebase --quit`) before rebuilding.
