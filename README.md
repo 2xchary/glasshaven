@@ -61,7 +61,17 @@ The desktop icons come back when Glasshaven quits.
 - To-dos, habits and water are saved in `%APPDATA%\Homebase\data.json`.
 - Games come from the installed Steam library; Spin picks one, clicking a cover launches it.
 - Now playing shows whatever Windows media controls report (Spotify, browser, ...), with previous/play/next.
-- Google Calendar, Canvas and GitHub are placeholders until they are connected.
+- Calendar: connect Google Calendar, Canvas (or any other iCal link) right on the card. Click **+ Google Calendar**
+  or **+ Canvas**, follow the steps to copy the calendar's private feed link, then click **Paste link**.
+  Up next lists what's coming (classes, events, homework due); clicking one opens it in Canvas, or that day in
+  Google Calendar. Days with something on them get a dot. Feeds refresh every 15 minutes.
+  **Calendars** on the card shows what is connected and removes one.
+  - The links are kept in `config.json` under `"calendars"`. Treat them like passwords: anyone with one can read that calendar.
+  - Google: the link is the "Secret address in iCal format" (Settings → your calendar → Integrate calendar).
+    Some school or work accounts have it turned off by the admin.
+  - Repeating events: daily, weekly, monthly and yearly repeats are shown; rarer rules show only their first time.
+    Times with a time zone are read as your own local time.
+- GitHub is a placeholder until it is connected.
 
 ## Launcher (Win key)
 

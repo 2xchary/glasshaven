@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
 
+use crate::calendar::{self as cal, CalState, CalendarLink, Event, Source};
 use crate::desktop_items::{DesktopItem, ItemKind};
 use crate::gfx::rgba;
 use crate::home::{rect, Painter};
@@ -66,6 +67,19 @@ pub enum Action {
     Media(u8),
     SetVolume(u8),
     ToggleMute,
+    /// Calendar card: switch between Up next, the calendar list and the connect steps.
+    CalendarView(CalView),
+    /// Calendar card: read a feed link from the clipboard and connect it.
+    PasteCalendar(Source),
+    RemoveCalendar(usize),
+}
+
+/// What the bottom of the Calendar card shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CalView {
+    Upcoming,
+    Manage,
+    Steps(Source),
 }
 
 pub struct HomeData {
@@ -82,6 +96,11 @@ pub struct HomeData {
     pub input: String,
     pub media: Option<crate::media::NowPlaying>,
     covers: HashMap<String, Option<IWICBitmap>>,
+    pub cal: CalState,
+    pub cal_links: Vec<CalendarLink>,
+    pub cal_view: CalView,
+    /// A short message on the Calendar card ("That isn't a calendar link", ...).
+    pub cal_note: String,
 }
 
 impl HomeData {
@@ -100,6 +119,10 @@ impl HomeData {
             input: String::new(),
             media: None,
             covers: HashMap::new(),
+            cal: CalState::default(),
+            cal_links: Vec::new(),
+            cal_view: CalView::Upcoming,
+            cal_note: String::new(),
         }
     }
 }
@@ -282,6 +305,11 @@ fn days_in_month(year: u16, month: u16) -> u16 {
 fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let t = d.now;
     let y0 = header(p, w, "Calendar", "");
+    // Connecting and managing calendars get the whole card, so the steps always fit.
+    if d.cal_view != CalView::Upcoming {
+        calendar_lower(p, w, h, y0, d);
+        return;
+    }
     p.text(&format!("{} {}", MONTHS_LONG[(t.wMonth as usize + 11) % 12], t.wYear), rect(PAD_X, y0 - 4.0, w - 2.0 * PAD_X, 24.0), 18.0, 600, -1, white(1.0));
     let grid_y = y0 + 28.0;
     let cell = (w - 2.0 * PAD_X) / 7.0;
@@ -293,6 +321,14 @@ fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let prev_n = days_in_month(if t.wMonth == 1 { t.wYear - 1 } else { t.wYear }, if t.wMonth == 1 { 12 } else { t.wMonth - 1 }) as i32;
     let rows = ((first_dow + n) as f32 / 7.0).ceil() as i32;
     let row_h = 28.0;
+    // Days this month with something on them get a small dot.
+    let mut marked: HashMap<i32, Source> = HashMap::new();
+    for e in &d.cal.events {
+        let (ey, em, ed) = cal::civil_from_days(e.start.div_euclid(1440));
+        if ey == t.wYear as i64 && em == t.wMonth as i64 {
+            marked.entry(ed as i32).or_insert(e.source);
+        }
+    }
     for i in 0..rows * 7 {
         let day = i - first_dow + 1;
         let (label, alpha) = if day < 1 {
@@ -310,17 +346,180 @@ fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
         } else {
             p.text(&label.to_string(), rect(cx, cy, cell, 24.0), 12.5, 400, 0, white(alpha));
         }
+        if (1..=n).contains(&day) && day != t.wDay as i32 {
+            if let Some(s) = marked.get(&day) {
+                p.dot(cx + cell / 2.0, cy + 23.0, 2.0, source_color(*s, 0.95));
+            }
+        }
     }
     let y = grid_y + 22.0 + rows as f32 * row_h + 10.0;
     if y + 70.0 < h {
         p.line(PAD_X, y, w - PAD_X, y, white(0.14), 1.0);
-        p.text("UP NEXT", rect(PAD_X, y + 12.0, w - 2.0 * PAD_X, 16.0), 11.5, 600, -1, white(0.9));
-        p.dot(PAD_X + 4.0, y + 44.0, 4.0, c(BLUE, 1.0));
-        p.text("Google Calendar: not connected yet", rect(PAD_X + 16.0, y + 34.0, w - 2.0 * PAD_X - 16.0, 20.0), 12.0, 400, -1, white(0.8));
-        p.dot(PAD_X + 4.0, y + 68.0, 4.0, c(ORANGE, 1.0));
-        p.text("Canvas homework: not connected yet", rect(PAD_X + 16.0, y + 58.0, w - 2.0 * PAD_X - 16.0, 20.0), 12.0, 400, -1, white(0.8));
+        calendar_lower(p, w, h, y + 12.0, d);
     }
 }
+
+fn source_color(s: Source, a: f32) -> D2D1_COLOR_F {
+    match s {
+        Source::Google => c(BLUE, a),
+        Source::Canvas => c(ORANGE, a),
+        Source::Other => c(VIOLET, a),
+    }
+}
+
+/// Small text link at the right of a section title.
+fn corner_link(p: &mut Painter, w: f32, y: f32, label: &str, action: Action) {
+    let r = rect(w - PAD_X - 90.0, y, 90.0, 16.0);
+    p.text(label, r, 11.5, 600, 1, white(0.9));
+    p.hit(r, action);
+}
+
+/// "Tomorrow · 3:00 PM", "Due Friday · 11:59 PM", "Wed, Dec 17".
+fn when_label(e: &Event, now: &SYSTEMTIME) -> String {
+    let today = cal::days_from_civil(now.wYear as i64, now.wMonth as i64, now.wDay as i64);
+    let day = e.start.div_euclid(1440);
+    let (_, m, dd) = cal::civil_from_days(day);
+    let wd = cal::weekday(day) as usize;
+    let mut s = match day - today {
+        0 => "Today".to_string(),
+        1 => "Tomorrow".to_string(),
+        2..=6 => DAYS_LONG[wd].to_string(),
+        _ => format!("{}, {} {}", &DAYS_LONG[wd][..3], &MONTHS_LONG[(m as usize + 11) % 12][..3], dd),
+    };
+    if e.source == Source::Canvas {
+        s = format!("Due {}", if day - today <= 1 { s.to_lowercase() } else { s });
+    }
+    if !e.all_day {
+        let mins = e.start.rem_euclid(1440);
+        let (h, mi) = (mins / 60, mins % 60);
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        s = format!("{s} · {h12}:{mi:02} {}", if h < 12 { "AM" } else { "PM" });
+    }
+    s
+}
+
+/// The part of the Calendar card under the month: Up next, the calendar list,
+/// or the steps for connecting one.
+fn calendar_lower(p: &mut Painter, w: f32, h: f32, y: f32, d: &mut HomeData) {
+    let inner = w - 2.0 * PAD_X;
+    let note = |p: &mut Painter, d: &HomeData, y: f32| {
+        if !d.cal_note.is_empty() {
+            p.text(&d.cal_note, rect(PAD_X, y, inner, 18.0), 11.5, 500, -1, c(ORANGE, 1.0));
+        }
+    };
+    let add_buttons = |p: &mut Painter, y: f32| {
+        let bw = (inner - 8.0) / 2.0;
+        button(p, PAD_X, y, bw, "+ Google Calendar", Action::CalendarView(CalView::Steps(Source::Google)));
+        button(p, PAD_X + bw + 8.0, y, bw, "+ Canvas", Action::CalendarView(CalView::Steps(Source::Canvas)));
+    };
+    match d.cal_view {
+        CalView::Upcoming if d.cal_links.is_empty() => {
+            p.text("UP NEXT", rect(PAD_X, y, inner, 16.0), 11.5, 600, -1, white(0.9));
+            p.text("Connect a calendar to see classes,", rect(PAD_X, y + 24.0, inner, 18.0), 12.0, 400, -1, white(0.8));
+            p.text("events and homework here.", rect(PAD_X, y + 42.0, inner, 18.0), 12.0, 400, -1, white(0.8));
+            add_buttons(p, y + 70.0);
+            note(p, d, y + 106.0);
+        }
+        CalView::Upcoming => {
+            p.text("UP NEXT", rect(PAD_X, y, inner, 16.0), 11.5, 600, -1, white(0.9));
+            corner_link(p, w, y, "Calendars", Action::CalendarView(CalView::Manage));
+            let now_min = cal::minutes_of(&d.now);
+            let today = now_min.div_euclid(1440);
+            let mut ry = y + 24.0;
+            let bottom = h - PAD_Y - if d.cal.failed.is_empty() { 0.0 } else { 20.0 };
+            let upcoming = d.cal.events.iter().filter(|e| if e.all_day { e.start.div_euclid(1440) >= today } else { e.start >= now_min });
+            let mut shown = 0;
+            for e in upcoming {
+                if ry + 38.0 > bottom {
+                    break;
+                }
+                p.dot(PAD_X + 4.0, ry + 10.0, 4.0, source_color(e.source, 1.0));
+                p.text(&e.title, rect(PAD_X + 16.0, ry, inner - 16.0, 20.0), 13.0, 500, -1, white(1.0));
+                p.text(&when_label(e, &d.now), rect(PAD_X + 16.0, ry + 18.0, inner - 16.0, 16.0), 11.5, 400, -1, white(0.72));
+                if let Some(link) = &e.link {
+                    p.hit(rect(PAD_X - 6.0, ry - 2.0, inner + 12.0, 38.0), Action::Open(link.clone()));
+                }
+                ry += 40.0;
+                shown += 1;
+            }
+            if shown == 0 {
+                let msg = if d.cal.loaded { "Nothing coming up in the next few weeks" } else { "Getting your calendars…" };
+                p.text(msg, rect(PAD_X, ry, inner, 18.0), 12.0, 400, -1, white(0.75));
+            }
+            if !d.cal.failed.is_empty() {
+                let r = rect(PAD_X, h - PAD_Y - 16.0, inner, 16.0);
+                p.text("A calendar couldn't update · see Calendars", r, 11.5, 500, -1, c(ORANGE, 1.0));
+                p.hit(r, Action::CalendarView(CalView::Manage));
+            }
+        }
+        CalView::Manage => {
+            p.text("CALENDARS", rect(PAD_X, y, inner, 16.0), 11.5, 600, -1, white(0.9));
+            corner_link(p, w, y, "Done", Action::CalendarView(CalView::Upcoming));
+            let mut ry = y + 24.0;
+            for (i, link) in d.cal_links.iter().enumerate() {
+                if ry + 26.0 > h - PAD_Y - 64.0 {
+                    break;
+                }
+                let same = d.cal_links[..i].iter().filter(|l| l.source == link.source).count();
+                let mut name = link.source.name().to_string();
+                if same > 0 {
+                    name = format!("{name} {}", same + 1);
+                }
+                if d.cal.failed.contains(&i) {
+                    name.push_str(" · couldn't update");
+                }
+                p.dot(PAD_X + 4.0, ry + 10.0, 4.0, source_color(link.source, 1.0));
+                p.text(&name, rect(PAD_X + 16.0, ry, inner - 90.0, 20.0), 12.5, 400, -1, white(1.0));
+                let r = rect(w - PAD_X - 70.0, ry, 70.0, 20.0);
+                p.text("Remove", r, 11.5, 500, 1, white(0.8));
+                p.hit(r, Action::RemoveCalendar(i));
+                ry += 26.0;
+            }
+            if d.cal_links.is_empty() {
+                p.text("None connected yet.", rect(PAD_X, ry, inner, 20.0), 12.0, 400, -1, white(0.75));
+                ry += 26.0;
+            }
+            p.text("Add a calendar", rect(PAD_X, ry + 4.0, inner, 16.0), 11.0, 400, -1, white(0.72));
+            add_buttons(p, ry + 24.0);
+            note(p, d, ry + 60.0);
+        }
+        CalView::Steps(src) => {
+            p.text(&format!("CONNECT {}", src.name().to_uppercase()), rect(PAD_X, y, inner - 90.0, 16.0), 11.5, 600, -1, white(0.9));
+            corner_link(p, w, y, "Back", Action::CalendarView(if d.cal_links.is_empty() { CalView::Upcoming } else { CalView::Manage }));
+            let steps: &[&str] = match src {
+                Source::Google => &[
+                    "1. Click Open settings below.",
+                    "2. On the left, pick your calendar.",
+                    "3. In Integrate calendar, copy the",
+                    "    Secret address in iCal format.",
+                    "4. Come back and click Paste link.",
+                ],
+                _ => &[
+                    "1. In Canvas, open Calendar.",
+                    "2. At the bottom right, click",
+                    "    Calendar Feed and copy the link.",
+                    "3. Come back and click Paste link.",
+                ],
+            };
+            let mut ry = y + 24.0;
+            for s in steps {
+                p.text(s, rect(PAD_X, ry, inner, 18.0), 12.0, 400, -1, white(0.85));
+                ry += 19.0;
+            }
+            ry += 8.0;
+            if src == Source::Google {
+                let bw = (inner - 8.0) / 2.0;
+                button(p, PAD_X, ry, bw, "Open settings", Action::Open(GOOGLE_SETTINGS.into()));
+                button(p, PAD_X + bw + 8.0, ry, bw, "Paste link", Action::PasteCalendar(src));
+            } else {
+                button(p, PAD_X, ry, inner, "Paste link", Action::PasteCalendar(src));
+            }
+            note(p, d, ry + 36.0);
+        }
+    }
+}
+
+pub const GOOGLE_SETTINGS: &str = "https://calendar.google.com/calendar/r/settings";
 
 fn desktop(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let y0 = header(p, w, "Desktop", "");

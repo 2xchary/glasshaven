@@ -21,6 +21,10 @@ pub struct Config {
     /// "fahrenheit" or "celsius".
     #[serde(default = "default_units")]
     pub units: String,
+    /// Connected calendar feeds (Google Calendar, Canvas, ...). Added from the
+    /// Calendar card; the links are private, like passwords.
+    #[serde(default)]
+    pub calendars: Vec<crate::calendar::CalendarLink>,
 }
 
 fn default_units() -> String {
@@ -29,11 +33,30 @@ fn default_units() -> String {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { city: String::new(), other_city: String::new(), units: default_units() }
+        Config { city: String::new(), other_city: String::new(), units: default_units(), calendars: Vec::new() }
     }
 }
 
 impl Config {
+    /// Saves the calendar list into config.json, keeping everything else in the
+    /// file as it is. False if the file could not be read as JSON (it is then
+    /// left alone rather than overwritten).
+    pub fn save_calendars(list: &[crate::calendar::CalendarLink]) -> bool {
+        let path = folder().join("config.json");
+        let mut v: serde_json::Value = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            Err(_) => serde_json::to_value(Config::default()).unwrap_or_default(),
+        };
+        let (Some(obj), Ok(cals)) = (v.as_object_mut(), serde_json::to_value(list)) else { return false };
+        obj.insert("calendars".into(), cals);
+        let _ = std::fs::create_dir_all(folder());
+        let tmp = folder().join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    }
+
     pub fn load() -> Config {
         let path = folder().join("config.json");
         match std::fs::read_to_string(&path) {

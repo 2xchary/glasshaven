@@ -11,6 +11,7 @@
 
 mod apps;
 mod audio;
+mod calendar;
 mod cards;
 mod claude_status;
 mod desktop_items;
@@ -101,6 +102,14 @@ const DISPLAY_WINDOW_MS: u128 = 10_000;
 const DISPLAY_CALM_MS: u32 = 4000;
 /// A finished weather fetch, handed from its thread to the window.
 static WEATHER: Mutex<Option<weather::WeatherState>> = Mutex::new(None);
+/// A finished calendar fetch, with the round it belongs to (older rounds are dropped).
+static CALENDAR: Mutex<Option<(u32, calendar::CalState)>> = Mutex::new(None);
+static CALENDAR_ROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WM_APP_CALENDAR: u32 = WM_APP + 60;
+/// Calendar feeds are fetched again every 15 minutes.
+const TIMER_CALENDAR: usize = 60;
+/// One quick retry after a calendar could not be read (no internet yet after waking up).
+const TIMER_CALENDAR_RETRY: usize = 61;
 const HOTKEY_QUIT: i32 = 1;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
@@ -329,6 +338,7 @@ fn run() -> Result<()> {
         SetTimer(controller, TIMER_WEATHER, 30 * 60 * 1000, None);
         SetTimer(controller, TIMER_CONFIG, 10_000, None);
         SetTimer(controller, TIMER_STEAM, 30 * 60 * 1000, None);
+        SetTimer(controller, TIMER_CALENDAR, 15 * 60 * 1000, None);
         watch_desktop();
 
         println!("Glasshaven dock running. Quit: Ctrl+Alt+Shift+Q (or Ctrl+C here). Recover: homebase --restore");
@@ -436,6 +446,8 @@ impl App {
         self.sample_system();
         let config = store::Config::load();
         self.city = config.city.clone();
+        self.data.cal_links = config.calendars.clone();
+        start_calendar(config.calendars.clone());
         start_weather(config);
     }
 
@@ -811,6 +823,61 @@ impl App {
             }
             Action::Power(_) => {}
             a @ (Action::Media(_) | Action::SetVolume(_) | Action::ToggleMute) => self.island_action(a),
+            Action::CalendarView(v) => {
+                self.data.cal_view = v;
+                self.data.cal_note.clear();
+                self.invalidate_card(CardKind::Calendar);
+            }
+            Action::PasteCalendar(src) => {
+                use calendar::{CalendarLink, Source};
+                let d = &mut self.data;
+                match calendar::clipboard_text().as_deref().and_then(calendar::clean_link) {
+                    None => d.cal_note = "No calendar link on the clipboard yet.".into(),
+                    Some(url) if calendar::not_a_feed(&url).is_some() => {
+                        d.cal_note = calendar::not_a_feed(&url).unwrap_or_default().into();
+                    }
+                    Some(url) if d.cal_links.iter().any(|l| l.url == url) => {
+                        d.cal_note.clear();
+                        d.cal_view = cards::CalView::Upcoming;
+                    }
+                    Some(url) => {
+                        let source = match calendar::detect(&url) {
+                            Source::Other => src,
+                            found => found,
+                        };
+                        let mut list = d.cal_links.clone();
+                        list.push(CalendarLink { source, url });
+                        if store::Config::save_calendars(&list) {
+                            d.cal_links = list;
+                            d.cal_note.clear();
+                            d.cal_view = cards::CalView::Upcoming;
+                            d.cal.loaded = false;
+                            start_calendar(d.cal_links.clone());
+                        } else {
+                            d.cal_note = "Couldn't save: config.json has a mistake in it.".into();
+                        }
+                    }
+                }
+                self.invalidate_card(CardKind::Calendar);
+            }
+            Action::RemoveCalendar(i) => {
+                let d = &mut self.data;
+                if i < d.cal_links.len() {
+                    let mut list = d.cal_links.clone();
+                    list.remove(i);
+                    if store::Config::save_calendars(&list) {
+                        d.cal_links = list;
+                        d.cal = calendar::CalState { loaded: false, ..Default::default() };
+                        if d.cal_links.is_empty() {
+                            d.cal_view = cards::CalView::Upcoming;
+                        }
+                        start_calendar(d.cal_links.clone());
+                    } else {
+                        d.cal_note = "Couldn't save: config.json has a mistake in it.".into();
+                    }
+                }
+                self.invalidate_card(CardKind::Calendar);
+            }
             Action::SetWater(n) => {
                 let w = self.data.store.water_today(&today);
                 // Clicking the last filled glass takes it back.
@@ -1372,9 +1439,20 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     },
                     TIMER_SYSTEM => app.sample_system(),
                     TIMER_WEATHER => start_weather(store::Config::load()),
+                    TIMER_CALENDAR => start_calendar(app.data.cal_links.clone()),
+                    TIMER_CALENDAR_RETRY => unsafe {
+                        let _ = KillTimer(controller, TIMER_CALENDAR_RETRY);
+                        start_calendar(app.data.cal_links.clone());
+                    },
                     TIMER_CONFIG => {
                         // Picks up a city typed into config.json without a restart.
                         let config = store::Config::load();
+                        if config.calendars != app.data.cal_links {
+                            // Calendars added or removed by hand in config.json.
+                            app.data.cal_links = config.calendars.clone();
+                            app.data.cal = calendar::CalState::default();
+                            start_calendar(config.calendars.clone());
+                        }
                         if config.city != app.city {
                             app.city = config.city.clone();
                             app.data.weather = weather::WeatherState::Loading;
@@ -1423,6 +1501,29 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     }
                 }
                 app.invalidate(); // the highlighted app changed
+                return Some(LRESULT(0));
+            }
+            WM_APP_CALENDAR => {
+                let done = CALENDAR.lock().ok().and_then(|mut g| g.take());
+                if let Some((round, state)) = done {
+                    if round == CALENDAR_ROUND.load(Ordering::SeqCst) {
+                        let mut state = state;
+                        if !state.failed.is_empty() {
+                            // Keep what was shown for a calendar that couldn't be read this time.
+                            let old = std::mem::take(&mut app.data.cal.events);
+                            state.events.extend(old.into_iter().filter(|e| state.failed.contains(&e.feed)));
+                            state.events.sort_by(|a, b| (a.start, !a.all_day, &a.title).cmp(&(b.start, !b.all_day, &b.title)));
+                            if let Some(hint) = state.failed.iter().find_map(|i| app.data.cal_links.get(*i).and_then(|l| calendar::failure_hint(&l.url))) {
+                                app.data.cal_note = hint.into();
+                            }
+                            unsafe {
+                                SetTimer(controller, TIMER_CALENDAR_RETRY, 90_000, None);
+                            }
+                        }
+                        app.data.cal = state;
+                        app.invalidate_card(cards::CardKind::Calendar);
+                    }
+                }
                 return Some(LRESULT(0));
             }
             WM_APP_WEATHER => {
@@ -1864,6 +1965,25 @@ fn open_path(path: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Fetches the calendar feeds on a worker thread and tells the window when done.
+fn start_calendar(links: Vec<calendar::CalendarLink>) {
+    let round = CALENDAR_ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    std::thread::spawn(move || {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let state = calendar::fetch_all(&links, &now);
+        if round != CALENDAR_ROUND.load(Ordering::SeqCst) {
+            return; // a newer fetch has started since
+        }
+        if let Ok(mut g) = CALENDAR.lock() {
+            *g = Some((round, state));
+        }
+        let controller = HWND(CONTROLLER.load(Ordering::SeqCst) as _);
+        unsafe {
+            let _ = PostMessageW(controller, WM_APP_CALENDAR, WPARAM(0), LPARAM(0));
+        }
+    });
 }
 
 /// Fetches the weather on a worker thread and tells the window when done.

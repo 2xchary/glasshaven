@@ -14,6 +14,25 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// GETs https://{host}{path} and returns the body as text.
 pub fn get(host: &str, path: &str) -> Option<String> {
+    get_limited(host, path, 2_000_000)
+}
+
+/// GETs a full https:// link (host, path and query), allowing up to `max` bytes.
+pub fn get_url(url: &str, max: usize) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (host, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'?' => (&rest[..i], format!("/{}", &rest[i..])),
+        Some(i) => (&rest[..i], rest[i..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if host.is_empty() || host.contains(':') || host.contains('@') {
+        return None;
+    }
+    get_limited(host, &path, max)
+}
+
+fn get_limited(host: &str, path: &str, max: usize) -> Option<String> {
     unsafe {
         let session = WinHttpOpen(w!("Homebase/0.1"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
         if session.is_null() {
@@ -53,7 +72,7 @@ pub fn get(host: &str, path: &str) -> Option<String> {
                     let mut read = 0u32;
                     WinHttpReadData(request, chunk.as_mut_ptr() as *mut _, available, &mut read).ok()?;
                     out.extend_from_slice(&chunk[..read as usize]);
-                    if out.len() > 2_000_000 {
+                    if out.len() > max {
                         return None;
                     }
                 }
