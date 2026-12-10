@@ -1696,7 +1696,13 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                             let _ = InvalidateRect(l.hwnd, None, false);
                         }
                     },
-                    TIMER_SYSTEM => app.sample_system(),
+                    // Game mode: everything it feeds is hidden, so do no work while
+                    // the game runs. The first tick after the game catches up.
+                    TIMER_SYSTEM => {
+                        if app.game.is_none() {
+                            app.sample_system();
+                        }
+                    }
                     TIMER_WEATHER => start_weather(store::Config::load()),
                     TIMER_CALENDAR => start_calendar(app.data.cal_links.clone()),
                     TIMER_GITHUB => {
