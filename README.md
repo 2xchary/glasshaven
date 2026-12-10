@@ -140,8 +140,14 @@ Memory: about 21 MB private when idle, about 30 MB while animating (what Task Ma
 ## Starts at sign-in
 
 Glasshaven starts when you sign in from the `Homebase` value in
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"...\target\release\homebase.exe"`). It has no console
-window; to see its messages, redirect them: `homebase > log.txt`.
-It runs the exe in `target\release`, so quit it (`homebase --quit`) before rebuilding.
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which runs an installed copy:
+`%LOCALAPPDATA%\Homebase\homebase.exe`. Builds in `target\release` never change what starts at sign-in, so a
+half-finished test build can't show up after a restart. When a build is good, install it:
+
+    cargo build --release
+    powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+`install.ps1` stops the running copy, copies the build over, sets the sign-in entry and starts the installed copy.
+It has no console window; to see its messages, redirect them: `homebase > log.txt`.
 To turn autostart off:
 `Remove-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Homebase`
