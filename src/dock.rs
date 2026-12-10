@@ -383,7 +383,13 @@ impl Dock {
                     for (index, group) in mine {
                         let slot = rect(x, top, x + SLOT, top + SLOT);
                         let active = group.is_active();
-                        self.slot_bg(rt, &brush, slot, Hit::App(index), if active { 0.16 } else { 0.0 })?;
+                        // Monotone icons sit on a glass tile, like the dock's own buttons.
+                        let base = match (active, crate::gfx::monotone()) {
+                            (true, _) => 0.16,
+                            (false, true) => 0.08,
+                            (false, false) => 0.0,
+                        };
+                        self.slot_bg(rt, &brush, slot, Hit::App(index), base)?;
                         let ix = slot.left + (SLOT - ICON) / 2.0;
                         let iy = slot.top + (SLOT - ICON) / 2.0 - 2.0;
                         if let Some(bmp) = self.bitmap_for(rt, gfx, group) {

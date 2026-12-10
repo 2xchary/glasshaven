@@ -454,11 +454,36 @@ impl App {
     }
 
     /// First fill of every card's data; slow parts (weather) run on a thread.
+    /// Colour or monotone app icons, as config.json says. On a change, every
+    /// cached icon is dropped (not kept beside the new ones) and redrawn.
+    fn apply_icon_style(&mut self, config: &store::Config) {
+        if gfx::set_icon_style(config.monotone_icons(), config.icon_tint()) {
+            self.gfx.forget_all_icons();
+            for d in &mut self.docks {
+                d.forget_bitmaps_except(&[]);
+            }
+            self.invalidate();
+            self.invalidate_card(cards::CardKind::Desktop);
+        }
+    }
+
+    /// Re-measures the wallpaper if it changed; on a light one the glass gets a
+    /// thicker wash. Repaints every glass window through the Energy Saver path.
+    fn refresh_backdrop(&mut self) {
+        if self.gfx.refresh_backdrop() {
+            unsafe {
+                let _ = PostMessageW(HWND(CONTROLLER.load(Ordering::SeqCst) as _), WM_APP_POWER, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     fn load_card_data(&mut self) {
         self.data.desktop = desktop_items::list();
         self.data.games = steam::games();
         self.sample_system();
         let config = store::Config::load();
+        self.apply_icon_style(&config);
+        self.refresh_backdrop();
         self.city = config.city.clone();
         self.data.cal_links = config.calendars.clone();
         start_calendar(config.calendars.clone());
@@ -1539,6 +1564,23 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     TIMER_CONFIG => {
                         // Picks up a city typed into config.json without a restart.
                         let config = store::Config::load();
+                        app.apply_icon_style(&config);
+                        app.refresh_backdrop();
+                        // About once a minute, hand back memory Windows left with us
+                        // that nothing is using (mostly graphics libraries, idle at
+                        // ~20 MB of ~90). Pages come back from RAM if needed again.
+                        // Not while the launcher is open, so it never stutters.
+                        static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let launcher_open = app.launcher.as_ref().is_some_and(|l| l.visible);
+                        if TICKS.fetch_add(1, Ordering::Relaxed) % 6 == 5 && !launcher_open {
+                            unsafe {
+                                let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(
+                                    windows::Win32::System::Threading::GetCurrentProcess(),
+                                    usize::MAX,
+                                    usize::MAX,
+                                );
+                            }
+                        }
                         if config.calendars != app.data.cal_links {
                             // Calendars added or removed by hand in config.json.
                             app.data.cal_links = config.calendars.clone();
@@ -1917,11 +1959,15 @@ fn fullscreen_monitor(fg: HWND) -> Option<HMONITOR> {
 /// as its own X button would, so apps can still ask to save first.
 fn app_menu(pod: HWND, lparam: LPARAM, windows: &[HWND]) {
     const CMD_CLOSE: usize = 1;
+    const CMD_MONOTONE: usize = 2;
     let label = if windows.len() > 1 { format!("Close all {} windows", windows.len()) } else { "Close window".to_string() };
     let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, windows::core::PCWSTR(label.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let mono_flags = if gfx::monotone() { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, mono_flags, CMD_MONOTONE, w!("Monotone icons"));
         let (x, y) = xy(lparam);
         let mut pt = windows::Win32::Foundation::POINT { x, y };
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(pod, &mut pt);
@@ -1941,7 +1987,15 @@ fn app_menu(pod: HWND, lparam: LPARAM, windows: &[HWND]) {
         );
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        if cmd.0 as usize == CMD_CLOSE {
+        if cmd.0 as usize == CMD_MONOTONE {
+            // Saved to config.json, so it lasts; applied now.
+            let _ = store::Config::save_icon_style(!gfx::monotone());
+            let config = store::Config::load();
+            with_app(|app| app.apply_icon_style(&config));
+            if IsWindow(before).as_bool() {
+                let _ = SetForegroundWindow(before);
+            }
+        } else if cmd.0 as usize == CMD_CLOSE {
             for w in windows {
                 let _ = PostMessageW(*w, WM_CLOSE, WPARAM(0), LPARAM(0));
             }

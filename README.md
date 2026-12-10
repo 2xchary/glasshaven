@@ -87,8 +87,10 @@ Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc
 
 - Left: launcher button and a Search pill (both open the launcher). Middle: running apps. Right: the button
   for the old taskbar, the ^ tray peek, Wi-Fi, volume, battery (amber dot = restart needed), clock.
-- Glass is a light blur with a thin violet wash, so the wallpaper shows through. The home cards and the island
-  use the same glass.
+- Glass is a light blur with a thin violet wash, so the wallpaper shows through. The home cards, the island and
+  the launcher use the same glass (the launcher's tint is deeper, as it opens over app windows). Glasshaven
+  measures how bright the wallpaper is and thickens the wash on a light one, so white text and icons stay
+  readable whatever wallpaper is set. A new wallpaper is picked up within 10 seconds.
 - The dock hides only while the window in front really fills the screen (games, videos).
 - Game mode: while a full-screen game is in front (also exclusive full screen at its own resolution), the dock and
   island hide and Glasshaven stands completely still. Nothing is rebuilt or moved, no alerts pop up, and Win goes to
@@ -98,8 +100,13 @@ Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc
 - Right-click an app in the dock to close it (all its windows if it has several). Apps can still ask to save first.
   Apps running as administrator ignore this; close those from the app itself.
 - Buttons and cards fade in a highlight on hover and darken when pressed. Animations only run while something moves;
-  a window keeps its drawing surface while it animates and lets it go a few seconds after.
+  a window keeps its drawing surface while it animates and lets it go a few seconds after. About once a minute
+  (not while the launcher is open) Glasshaven hands back memory it isn't using, so it idles at about 20 MB.
 - App and file icons are fetched at the exact pixel size they are drawn at, so they stay sharp at any scaling.
+- Monotone icons: right-click any app in the dock and pick "Monotone icons" (pick it again for full colour). Each
+  icon becomes a white line glyph on a glass tile, like the dock's own buttons: a crisp outline round its shape, its
+  inner details solid, and its main fill faint, so it suits any wallpaper. It also applies to the launcher and the
+  desktop card. It's saved in `config.json` as `"icon_style": "monotone"` or `"color"`. An optional `"icon_tint": "#RRGGBB"` changes the white.
 - While music plays, little equalizer bars move on the Now playing card and the island.
 - Glasshaven windows ignore "minimize all" (Win+D / Win+M), so cards never end up as title bars at the bottom.
 

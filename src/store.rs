@@ -25,19 +25,67 @@ pub struct Config {
     /// Calendar card; the links are private, like passwords.
     #[serde(default)]
     pub calendars: Vec<crate::calendar::CalendarLink>,
+    /// App icons in the dock and launcher: "color" (as the apps draw them) or
+    /// "monotone" (one tint that matches the glass). Also switched from the
+    /// right-click menu of any app in the dock.
+    #[serde(default = "default_icon_style")]
+    pub icon_style: String,
+    /// The monotone cut-out colour as "#RRGGBB"; empty = white.
+    #[serde(default)]
+    pub icon_tint: String,
 }
 
 fn default_units() -> String {
     "fahrenheit".into()
 }
 
+fn default_icon_style() -> String {
+    "color".into()
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Config { city: String::new(), other_city: String::new(), units: default_units(), calendars: Vec::new() }
+        Config {
+            city: String::new(),
+            other_city: String::new(),
+            units: default_units(),
+            calendars: Vec::new(),
+            icon_style: default_icon_style(),
+            icon_tint: String::new(),
+        }
     }
 }
 
 impl Config {
+    pub fn monotone_icons(&self) -> bool {
+        self.icon_style.trim().eq_ignore_ascii_case("monotone")
+    }
+
+    pub fn icon_tint(&self) -> u32 {
+        crate::gfx::parse_hex(&self.icon_tint).unwrap_or(crate::gfx::DEFAULT_TINT)
+    }
+
+    /// Saves the icon style into config.json, keeping everything else as it is.
+    pub fn save_icon_style(monotone: bool) -> bool {
+        Self::save_value("icon_style", serde_json::Value::String(if monotone { "monotone" } else { "color" }.into()))
+    }
+
+    fn save_value(key: &str, value: serde_json::Value) -> bool {
+        let path = folder().join("config.json");
+        let mut v: serde_json::Value = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            Err(_) => serde_json::to_value(Config::default()).unwrap_or_default(),
+        };
+        let Some(obj) = v.as_object_mut() else { return false };
+        obj.insert(key.into(), value);
+        let _ = std::fs::create_dir_all(folder());
+        let tmp = folder().join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    }
+
     /// Saves the calendar list into config.json, keeping everything else in the
     /// file as it is. False if the file could not be read as JSON (it is then
     /// left alone rather than overwritten).

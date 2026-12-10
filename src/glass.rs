@@ -77,12 +77,30 @@ pub static SOLID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static NOTIFY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static NOTIFY_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// How bright the wallpaper is, 0 to 1000 (measured by Gfx::refresh_backdrop;
+/// 0 until then). On a light wallpaper the washes get thicker so white text
+/// and icons on the glass still read; on a dark one they stay thin.
+static BACKDROP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Records the wallpaper's brightness (0 to 1). True if the washes changed.
+pub fn set_backdrop(brightness: f32) -> bool {
+    let v = (brightness.clamp(0.0, 1.0) * 1000.0) as u32;
+    BACKDROP.swap(v, std::sync::atomic::Ordering::SeqCst) != v
+}
+
+/// Extra wash for a light wallpaper: 0 up to middling brightness, rising to 1
+/// for a nearly white one.
+fn lightness() -> f32 {
+    let b = BACKDROP.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+    ((b - 0.40) / 0.45).clamp(0.0, 1.0)
+}
+
 /// The violet painted over the glass (a thin wash, or solid under Energy Saver).
 pub fn wash() -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
     if SOLID.load(std::sync::atomic::Ordering::Relaxed) {
         crate::gfx::rgba(36, 26, 66, 0.97)
     } else {
-        crate::gfx::rgba(40, 26, 76, 0.26)
+        crate::gfx::rgba(40, 26, 76, 0.26 + 0.30 * lightness())
     }
 }
 
@@ -92,7 +110,7 @@ pub fn dock_wash() -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
     if SOLID.load(std::sync::atomic::Ordering::Relaxed) {
         wash()
     } else {
-        crate::gfx::rgba(40, 26, 76, 0.10)
+        crate::gfx::rgba(40, 26, 76, 0.10 + 0.38 * lightness())
     }
 }
 

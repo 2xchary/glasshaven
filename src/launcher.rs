@@ -82,8 +82,9 @@ impl Launcher {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        // A little more tint than the cards: it sits over busy app windows.
-        crate::glass::apply(hwnd, (16, 12, 36, 70));
+        // The same glass as the dock and cards: light blur, violet wash painted in
+        // paint_with (draw adds a little more, as it sits over busy app windows).
+        crate::glass::apply_blur(hwnd);
         Ok(Launcher {
             hwnd,
             dpi: 96,
@@ -315,13 +316,19 @@ fn moon(p: &mut Painter, cx: f32, cy: f32, c: windows::Win32::Graphics::Direct2D
 fn draw(p: &mut Painter, w: f32, h: f32, l: &Launcher, pinned: &[Entry], results: &[Entry]) {
     let inner = w - 2.0 * PAD;
 
+    // A deeper tint over the cards' glass: the launcher opens over any window,
+    // white pages included, and its white text and icons must read on all of them.
+    if !crate::glass::SOLID.load(std::sync::atomic::Ordering::Relaxed) {
+        p.fill(rect(0.0, 0.0, w, h), 8.0, rgba(18, 12, 36, 0.48));
+    }
+
     // Search box (typing goes here without clicking it).
     let sb = rect(PAD, PAD, inner, 46.0);
     p.fill(sb, 12.0, white(0.10));
     p.outline(sb, 12.0, white(0.16), 1.0);
-    p.dot(PAD + 24.0, PAD + 21.0, 7.0, white(0.75));
-    p.dot(PAD + 24.0, PAD + 21.0, 5.0, rgba(40, 32, 60, 1.0));
-    p.line(PAD + 29.0, PAD + 26.0, PAD + 34.0, PAD + 31.0, white(0.75), 2.2);
+    // Magnifier as a line glyph (a ring, not a filled disc, so the glass shows through).
+    p.arc_span(PAD + 24.0, PAD + 21.0, 6.0, 0.0, 1.0, white(0.8), 2.0);
+    p.line(PAD + 28.5, PAD + 25.5, PAD + 34.0, PAD + 31.0, white(0.8), 2.2);
     let text_r = rect(PAD + 46.0, PAD, inner - 60.0, 46.0);
     if l.query.is_empty() {
         p.text("Type to search apps, folders and files", text_r, 15.0, 400, -1, white(0.5));
@@ -402,7 +409,8 @@ fn draw(p: &mut Painter, w: f32, h: f32, l: &Launcher, pinned: &[Entry], results
         let armed = l.armed.map(|(b, _)| b) == Some(i);
         let bg = match (i, armed) {
             (2, true) => rgba(255, 92, 92, 0.55),
-            (2, false) => rgba(255, 92, 92, 0.26),
+            // Glass like the rest, with only a hint of red until it is armed.
+            (2, false) => rgba(255, 120, 140, 0.15),
             (_, true) => rgba(255, 184, 107, 0.45),
             _ => white(0.11),
         };
