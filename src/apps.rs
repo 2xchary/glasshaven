@@ -141,7 +141,7 @@ pub fn activate(group: &AppGroup) {
     }
 }
 
-fn focus(hwnd: HWND) {
+pub fn focus(hwnd: HWND) {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
@@ -150,7 +150,7 @@ fn focus(hwnd: HWND) {
     }
 }
 
-fn title_of(hwnd: HWND) -> String {
+pub fn title_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) } as usize;
     String::from_utf16_lossy(&buf[..n])

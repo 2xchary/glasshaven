@@ -255,6 +255,23 @@ impl Dock {
         self.invalidate();
     }
 
+    /// Where the icon of dock app `index` (into the app groups) is on screen, in pixels.
+    pub fn app_slot_rect(&self, index: usize) -> Option<RECT> {
+        let pod = self.pods.iter().find(|p| p.kind == PodKind::Apps)?;
+        let (r, _) = pod.hits.iter().find(|(_, h)| *h == Hit::App(index))?;
+        let s = self.dpi as f32 / 96.0;
+        let mut w = RECT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(pod.hwnd, &mut w).ok()?;
+        }
+        Some(RECT {
+            left: w.left + (r.left * s).round() as i32,
+            top: w.top + (r.top * s).round() as i32,
+            right: w.left + (r.right * s).round() as i32,
+            bottom: w.top + (r.bottom * s).round() as i32,
+        })
+    }
+
     /// Where the tray-and-clock pod is on screen, if it is showing (the island sits beside it).
     pub fn status_pod_rect(&self) -> Option<RECT> {
         let pod = self.pods.iter().find(|p| p.kind == PodKind::Status)?;
@@ -403,11 +420,28 @@ impl Dock {
                             let letter: String = group.title.chars().find(|c| c.is_alphanumeric()).into_iter().collect();
                             text(rt, &letter.to_uppercase(), &gfx.text_center, tile, &brush);
                         }
-                        // Running indicator: a wide pill for the app in front, a dot otherwise.
+                        // Running indicator: a wide pill for the app in front, a dot otherwise,
+                        // with a second dot beside it when the app has several windows.
+                        let n = group.windows.len();
                         let (pw, alpha) = if active { (14.0, 1.0) } else { (5.0, 0.6) };
+                        let extra = if n > 1 { 2.0 + 4.0 } else { 0.0 };
                         brush.SetColor(&rgba(255, 255, 255, alpha));
-                        let px0 = slot.left + (SLOT - pw) / 2.0;
+                        let px0 = slot.left + (SLOT - pw - extra) / 2.0;
                         rt.FillRoundedRectangle(&rounded(rect(px0, slot.bottom - 4.5, px0 + pw, slot.bottom - 1.5), 1.5), &brush);
+                        if n > 1 {
+                            let dx = px0 + pw + 2.0;
+                            brush.SetColor(&rgba(255, 255, 255, 0.6));
+                            rt.FillRoundedRectangle(&rounded(rect(dx, slot.bottom - 4.5, dx + 4.0, slot.bottom - 1.5), 1.5), &brush);
+                            // And a count badge on the icon's top-right corner.
+                            let (bx, by, br) = (ix + ICON - 1.0, iy + 1.0, 6.5);
+                            brush.SetColor(&rgba(255, 255, 255, 0.96));
+                            rt.FillEllipse(&D2D1_ELLIPSE { point: pt(bx, by), radiusX: br, radiusY: br }, &brush);
+                            if let Some(f) = gfx.format(9.0, 700, 0) {
+                                brush.SetColor(&rgba(34, 24, 58, 1.0));
+                                let label = if n > 9 { "9+".to_string() } else { n.to_string() };
+                                text(rt, &label, &f, rect(bx - br - 2.0, by - br - 0.5, bx + br + 2.0, by + br - 0.5), &brush);
+                            }
+                        }
                         hits.push((slot, Hit::App(index)));
                         x += SLOT + SLOT_GAP;
                     }

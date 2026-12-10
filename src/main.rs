@@ -25,6 +25,7 @@ mod http;
 mod keyhook;
 mod launcher;
 mod media;
+mod previews;
 mod status;
 mod steam;
 mod store;
@@ -123,6 +124,12 @@ static GITHUB_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 const WM_APP_GITHUB: u32 = WM_APP + 70;
 /// Pull requests are fetched again every 5 minutes.
 const TIMER_GITHUB: usize = 70;
+/// Watches the mouse while a dock app's window previews may open or are open.
+const TIMER_PREVIEW: usize = 95;
+/// How long the mouse rests on an icon before its previews open.
+const PREVIEW_DELAY_MS: u128 = 400;
+/// How long the previews stay after the mouse leaves the icon and the popup.
+const PREVIEW_LINGER_MS: u128 = 300;
 const HOTKEY_QUIT: i32 = 1;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
@@ -164,6 +171,13 @@ struct App {
     display_changes: Vec<std::time::Instant>,
     /// Display changes came in a burst: stand still until they stop.
     display_storm: bool,
+    /// Live pictures of a dock app's windows, above its icon (made on first use).
+    previews: Option<previews::Previews>,
+    /// The dock app the mouse rests on and since when; no time = clicked, so
+    /// its previews wait until the mouse leaves it.
+    preview_hover: Option<((String, isize), Option<std::time::Instant>)>,
+    /// When the mouse was last on the hovered icon or the previews.
+    preview_inside: std::time::Instant,
 }
 
 thread_local! {
@@ -315,6 +329,9 @@ fn run() -> Result<()> {
             rebuild_pending: false,
             display_changes: Vec::new(),
             display_storm: false,
+            previews: None,
+            preview_hover: None,
+            preview_inside: std::time::Instant::now(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|app| {
@@ -393,6 +410,7 @@ impl App {
     }
 
     fn build_docks(&mut self) {
+        self.hide_previews();
         for d in &mut self.docks {
             d.destroy();
         }
@@ -425,6 +443,121 @@ impl App {
             d.update_layout(&self.groups, &self.status);
         }
         self.invalidate();
+        self.sync_previews();
+    }
+
+    /// The app list changed: keep the open previews in step (only when its
+    /// windows really changed, since showing our own window fires the hooks too).
+    fn sync_previews(&mut self) {
+        let Some(key) = self.previews.as_ref().and_then(|p| p.key.clone()) else { return };
+        let shown = self.previews.as_ref().map(|p| p.windows()).unwrap_or_default();
+        match self.groups.iter().position(|g| g.key() == key) {
+            Some(i) if !self.groups[i].windows.is_empty() => {
+                let mut now = self.groups[i].windows.clone();
+                let mut was = shown;
+                now.sort_by_key(|h| h.0 as isize);
+                was.sort_by_key(|h| h.0 as isize);
+                if now != was {
+                    self.show_previews(i);
+                }
+            }
+            _ => self.hide_previews(),
+        }
+    }
+
+    fn hide_previews(&mut self) {
+        if let Some(p) = self.previews.as_mut() {
+            p.hide();
+        }
+    }
+
+    /// Opens (or switches) the previews to dock app `i`.
+    fn show_previews(&mut self, i: usize) {
+        let Some(group) = self.groups.get(i) else { return };
+        let Some(d) = self.docks.iter().find(|d| d.monitor == group.monitor) else { return };
+        let Some(slot) = d.app_slot_rect(i) else { return };
+        let (mon, dpi) = (monitor_rect(d.monitor), d.dpi);
+        if self.previews.is_none() {
+            match previews::Previews::create(self.hinst, w!("HomebaseWindow")) {
+                Ok(p) => self.previews = Some(p),
+                Err(_) => return,
+            }
+        }
+        if let Some(p) = self.previews.as_mut() {
+            p.show(group, slot, mon, dpi);
+        }
+    }
+
+    /// The mouse moved onto a dock app: start watching it for previews.
+    fn watch_previews(&self) {
+        unsafe {
+            SetTimer(self.controller(), TIMER_PREVIEW, 50, None);
+        }
+    }
+
+    /// TIMER_PREVIEW: opens the previews once the mouse rests on a dock app,
+    /// switches them as it slides along the dock, and closes
+    /// them a moment after it leaves both the icon and the previews.
+    fn preview_tick(&mut self) {
+        let now = std::time::Instant::now();
+        let stop = |app: &mut App| unsafe {
+            let _ = KillTimer(app.controller(), TIMER_PREVIEW);
+        };
+        if self.standing_still() || self.classic.is_some() || self.launcher.as_ref().is_some_and(|l| l.visible) {
+            self.hide_previews();
+            self.preview_hover = None;
+            stop(self);
+            return;
+        }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let under = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            WindowFromPoint(pt)
+        };
+        let shown = self.previews.as_ref().is_some_and(|p| p.is_shown());
+        if shown && self.previews.as_ref().is_some_and(|p| p.hwnd == under) {
+            self.preview_inside = now;
+            return;
+        }
+        // Which dock app is under the mouse, if any.
+        let over = self.docks.iter().find(|d| d.owns(under) && unsafe { IsWindowVisible(under) }.as_bool()).and_then(|d| {
+            (0..self.groups.len()).find(|&i| {
+                d.app_slot_rect(i).is_some_and(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+            })
+        });
+        match over {
+            Some(i) => {
+                let key = self.groups[i].key();
+                let since = match &self.preview_hover {
+                    Some((k, since)) if *k == key => *since,
+                    _ => Some(now),
+                };
+                self.preview_hover = Some((key.clone(), since));
+                if since.is_none() {
+                    // Just clicked: no previews for this icon until the mouse leaves it.
+                    if shown && now.duration_since(self.preview_inside).as_millis() >= PREVIEW_LINGER_MS {
+                        self.hide_previews();
+                    }
+                    return;
+                }
+                self.preview_inside = now;
+                let showing_this = self.previews.as_ref().and_then(|p| p.key.clone()) == Some(key);
+                if shown && !showing_this {
+                    self.show_previews(i); // sliding along the dock: switch at once
+                } else if !shown && since.is_some_and(|t| now.duration_since(t).as_millis() >= PREVIEW_DELAY_MS) {
+                    self.show_previews(i);
+                }
+            }
+            None => {
+                self.preview_hover = None;
+                if !shown {
+                    stop(self);
+                } else if now.duration_since(self.preview_inside).as_millis() >= PREVIEW_LINGER_MS {
+                    self.hide_previews();
+                    stop(self);
+                }
+            }
+        }
     }
 
     fn invalidate(&self) {
@@ -542,6 +675,10 @@ impl App {
         match self.docks[index].hit_test(hwnd, x, y) {
             Some(Hit::App(i)) => {
                 self.docks[index].pressed = None;
+                self.hide_previews();
+                if let Some((_, since)) = self.preview_hover.as_mut() {
+                    *since = None; // not again until the mouse leaves this icon
+                }
                 self.groups.get(i).map(|g| g.windows.clone())
             }
             _ => None,
@@ -566,6 +703,11 @@ impl App {
             if self.game.is_none() {
                 eprintln!("game mode on: a full-screen app is in front, Glasshaven stands still");
                 keyhook::GAME.store(true, Ordering::SeqCst);
+                self.hide_previews();
+                self.preview_hover = None;
+                unsafe {
+                    let _ = KillTimer(controller, TIMER_PREVIEW);
+                }
                 if let Some(l) = self.launcher.as_mut() {
                     if l.visible {
                         l.hide();
@@ -1035,7 +1177,9 @@ impl App {
             Hit::Launcher | Hit::Search => self.toggle_launcher(),
             Hit::Classic => self.start_classic(),
             Hit::App(i) => {
+                self.hide_previews();
                 if let Some(g) = self.groups.get(i) {
+                    self.preview_hover = Some((g.key(), None)); // not again until the mouse leaves
                     apps::activate(g);
                 }
             }
@@ -1061,6 +1205,7 @@ impl App {
     /// The ^ button: opens only Windows' hidden-icons popup, not the whole
     /// taskbar. The taskbar itself stays hidden the whole time.
     fn start_peek(&mut self) {
+        self.hide_previews();
         self.peeking = true;
         self.peek_return_to = unsafe { GetForegroundWindow() };
         // Win+B puts keyboard focus on the tray's first button, the "show hidden
@@ -1109,6 +1254,7 @@ impl App {
         }
         taskbar::PEEKING.store(true, Ordering::SeqCst); // the watchdog leaves it alone
         keyhook::ENABLED.store(false, Ordering::SeqCst);
+        self.hide_previews();
         for d in &mut self.docks {
             d.destroy();
         }
@@ -1223,6 +1369,7 @@ impl App {
 
     /// Win key or the dock's launcher button.
     fn toggle_launcher(&mut self) {
+        self.hide_previews();
         let Some(l) = self.launcher.as_mut() else { return };
         if l.visible {
             l.hide();
@@ -1509,6 +1656,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         }
                     },
                     TIMER_GAME => app.check_fullscreen(),
+                    TIMER_PREVIEW => app.preview_tick(),
                     TIMER_GAME_LAUNCHER => unsafe {
                         let _ = KillTimer(controller, TIMER_GAME_LAUNCHER);
                         app.launcher_from_game();
@@ -1760,6 +1908,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
     if app.classic.as_ref().map(|c| c.hwnd) == Some(hwnd) {
         return handle_classic(app, hwnd, msg, lparam);
     }
+    if app.previews.as_ref().map(|p| p.hwnd) == Some(hwnd) {
+        return handle_previews(app, hwnd, msg, lparam);
+    }
     if app.launcher.as_ref().map(|l| l.hwnd) == Some(hwnd) {
         return handle_launcher(app, hwnd, msg, wparam, lparam);
     }
@@ -1786,6 +1937,9 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_MOUSEMOVE => {
             let (x, y) = xy(lparam);
             let hit = app.docks[index].hit_test(hwnd, x, y);
+            if matches!(hit, Some(Hit::App(_))) {
+                app.watch_previews();
+            }
             if hit != app.docks[index].hover {
                 app.docks[index].hover = hit;
                 app.docks[index].hover_t = 0.0;
@@ -2432,6 +2586,89 @@ struct Classic {
     dpi: u32,
     hover: bool,
     pressed: bool,
+}
+
+/// The window previews above a dock app: hover highlights, click to switch, × to close.
+fn handle_previews(app: &mut App, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
+    let redraw = || unsafe {
+        let _ = InvalidateRect(hwnd, None, false);
+    };
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+            }
+            let App { previews, gfx, .. } = app;
+            if let Some(p) = previews.as_mut() {
+                p.paint(gfx);
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lparam);
+            if let Some(p) = app.previews.as_mut() {
+                let spot = p.hit_test(x, y);
+                if spot != p.hover {
+                    p.hover = spot;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    redraw();
+                }
+            }
+            app.preview_inside = std::time::Instant::now();
+            app.watch_previews();
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            if let Some(p) = app.previews.as_mut() {
+                p.hover = None;
+                p.pressed = None;
+                redraw();
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lparam);
+            if let Some(p) = app.previews.as_mut() {
+                p.pressed = p.hit_test(x, y);
+                redraw();
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = xy(lparam);
+            let mut close = false;
+            if let Some(p) = app.previews.as_mut() {
+                let was = p.pressed.take();
+                if let Some(spot) = p.hit_test(x, y).filter(|s| Some(*s) == was) {
+                    close = p.activate(spot);
+                }
+                redraw();
+            }
+            if close {
+                app.hide_previews();
+                // The mouse is probably still near the icon: don't pop straight back up.
+                if let Some((_, since)) = app.preview_hover.as_mut() {
+                    *since = None;
+                }
+            }
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
 }
 
 fn handle_classic(app: &mut App, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<LRESULT> {
