@@ -363,6 +363,14 @@ pub fn release_targets() {
     TARGETS.with(|t| t.borrow_mut().clear());
 }
 
+/// Draws with a Painter on a render target the caller made (no glass wash).
+/// Used by windows that are not rectangles, like the round Ctrl+Tab wheel.
+pub fn paint_on(rt: &ID2D1RenderTarget, dpi: u32, gfx: &mut Gfx, draw: impl FnOnce(&mut Painter)) {
+    let Ok(brush) = (unsafe { rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) }) else { return };
+    let mut p = Painter { rt, gfx, brush, hits: Vec::new(), scale: dpi as f32 / 96.0, fb: Feedback::default() };
+    draw(&mut p);
+}
+
 /// Little equalizer bars that dance while music plays (`x, y` = bottom left).
 pub fn eq_bars(p: &mut Painter, x: f32, y: f32, h: f32, c: D2D1_COLOR_F) {
     let t = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as f32 / 1000.0;
@@ -514,6 +522,48 @@ impl Painter<'_> {
             let (x0, y0) = at(start + (end - start) * i as f32 / steps as f32);
             let (x1, y1) = at(start + (end - start) * (i + 1) as f32 / steps as f32);
             self.line(x0, y0, x1, y1, c, width);
+        }
+    }
+
+    /// A filled slice of a ring (r0 inside, r1 outside). Angles are in turns,
+    /// 0 = top, clockwise; the slice must be less than a whole turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wedge(&self, cx: f32, cy: f32, r0: f32, r1: f32, start: f32, end: f32, c: D2D1_COLOR_F) {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_SIZE_F};
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+        };
+        let at = |r: f32, t: f32| {
+            let a = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+            D2D_POINT_2F { x: cx + r * a.cos(), y: cy + r * a.sin() }
+        };
+        let size = if end - start > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL };
+        unsafe {
+            let Ok(path) = self.gfx.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = path.Open() else { return };
+            sink.BeginFigure(at(r1, start), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(r1, end),
+                size: D2D_SIZE_F { width: r1, height: r1 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: size,
+            });
+            sink.AddLine(at(r0, end));
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: at(r0, start),
+                size: D2D_SIZE_F { width: r0, height: r0 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: size,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.color(c);
+            self.rt.FillGeometry(&path, &self.brush, None);
         }
     }
 

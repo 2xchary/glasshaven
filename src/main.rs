@@ -33,6 +33,7 @@ mod startapps;
 mod sysmon;
 mod taskbar;
 mod weather;
+mod wheel;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -52,7 +53,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SendInput, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    RegisterHotKey, ReleaseCapture, SendInput, SetCapture, TrackMouseEvent, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYBD_EVENT_FLAGS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_B,
     VK_A, VK_ESCAPE, VK_LWIN, VK_RETURN,
 };
@@ -361,6 +362,7 @@ fn run() -> Result<()> {
             app.update_island();
         });
         keyhook::start(controller, WM_APP_LAUNCHER);
+        wheel::start();
         glass::watch_power(controller, WM_APP_POWER);
         load_apps();
         SetTimer(controller, TIMER_CLOCK, Status::ms_to_next_minute(), None);
@@ -1635,7 +1637,7 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         if let Some(i) = app.island.as_mut() {
                             let mut pt = windows::Win32::Foundation::POINT::default();
                             let _ = GetCursorPos(&mut pt);
-                            if WindowFromPoint(pt) != i.hwnd {
+                            if WindowFromPoint(pt) != i.hwnd && !i.dragging_volume {
                                 i.open = false;
                                 media::WATCHED.store(false, Ordering::SeqCst);
                                 app.kick_anim();
@@ -2818,6 +2820,16 @@ fn handle_island(app: &mut App, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<
             let (x, y) = xy(lparam);
             let controller = app.controller();
             let Some(i) = app.island.as_mut() else { return Some(LRESULT(0)) };
+            // Dragging the volume bar: follow the mouse, even past the ends.
+            if i.dragging_volume {
+                let p = i.volume_at(x, y, true);
+                if let Some(p) = p {
+                    if app.status.volume != Some((p, false)) {
+                        app.island_action(cards::Action::SetVolume(p));
+                    }
+                }
+                return Some(LRESULT(0));
+            }
             unsafe {
                 let _ = KillTimer(controller, TIMER_ISLAND_CLOSE);
             }
@@ -2856,16 +2868,60 @@ fn handle_island(app: &mut App, hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
+            let (x, y) = xy(lparam);
+            let mut volume = None;
             if let Some(i) = app.island.as_mut() {
                 if i.fb.rect.is_some() {
                     i.fb.pressed = true;
                     redraw();
                 }
+                // Pressing the volume bar sets the volume there at once; holding
+                // and moving drags it.
+                if i.open {
+                    volume = i.volume_at(x, y, false);
+                    if volume.is_some() {
+                        i.dragging_volume = true;
+                        unsafe {
+                            SetCapture(hwnd);
+                        }
+                    }
+                }
+            }
+            if let Some(p) = volume {
+                app.island_action(cards::Action::SetVolume(p));
             }
             Some(LRESULT(0))
         }
+        WM_CAPTURECHANGED => {
+            if let Some(i) = app.island.as_mut() {
+                i.dragging_volume = false;
+            }
+            None
+        }
         WM_LBUTTONUP => {
             let (x, y) = xy(lparam);
+            if app.island.as_ref().is_some_and(|i| i.dragging_volume) {
+                // The volume was already set while pressing and dragging.
+                if let Some(i) = app.island.as_mut() {
+                    i.dragging_volume = false;
+                    i.fb.pressed = false;
+                }
+                unsafe {
+                    let _ = ReleaseCapture();
+                    // Watch for the mouse leaving again, and if it was let go
+                    // outside the island, close it like leaving it would.
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    SetTimer(app.controller(), TIMER_ISLAND_CLOSE, 350, None);
+                }
+                redraw();
+                return Some(LRESULT(0));
+            }
             let action = app.island.as_mut().and_then(|i| {
                 i.fb.pressed = false;
                 i.hit_test(x, y)

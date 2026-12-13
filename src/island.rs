@@ -25,6 +25,8 @@ use crate::sysmon::SysStats;
 const PILL: (f32, f32) = (190.0, 36.0);
 pub const ALERT: (f32, f32) = (340.0, 36.0);
 const SHEET: (f32, f32) = (360.0, 252.0);
+/// How far the volume bar's target reaches past each end of the bar.
+const VOLUME_INSET: f32 = 6.0;
 const TOP: f32 = 8.0;
 /// Space between the island and the clock pod.
 pub const GAP: f32 = 12.0;
@@ -85,6 +87,8 @@ pub struct Island {
     pub anchor: Option<RECT>,
     /// The dock stepped aside for a full-screen app: the island does too.
     pub suppressed: bool,
+    /// The volume bar is held down: moving the mouse sets the volume.
+    pub dragging_volume: bool,
 }
 
 impl Island {
@@ -109,6 +113,7 @@ impl Island {
             size_px: (0, 0),
             anchor: None,
             suppressed: false,
+            dragging_volume: false,
         })
     }
 
@@ -212,6 +217,19 @@ impl Island {
             .rev()
             .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
             .map(|(_, a)| a.clone())
+    }
+
+    /// The volume (0-100) for the mouse at this spot on the bar. `anywhere`
+    /// ignores the bar's height and clamps past its ends (while dragging).
+    pub fn volume_at(&self, x_px: i32, y_px: i32, anywhere: bool) -> Option<u8> {
+        let s = self.dpi as f32 / 96.0;
+        let (x, y) = (x_px as f32 / s, y_px as f32 / s);
+        let (r, _) = self.hits.iter().find(|(_, a)| matches!(a, Action::SetVolume(_)))?;
+        if !anywhere && !(x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+            return None;
+        }
+        let f = ((x - r.left - VOLUME_INSET) / (r.right - r.left - 2.0 * VOLUME_INSET)).clamp(0.0, 1.0);
+        Some((f * 100.0).round() as u8)
     }
 
     pub fn paint(&mut self, gfx: &mut Gfx, v: &View) {
@@ -349,7 +367,7 @@ fn sheet(p: &mut Painter, w: f32, v: &View) {
         }
     }
 
-    // Volume: speaker (mute) and a bar of 20 steps, each one clickable.
+    // Volume: speaker (mute) and a bar to press or drag.
     let vy = 132.0;
     let (level, muted) = v.volume.unwrap_or((0, false));
     let spk = rect(pad, vy, 30.0, 26.0);
@@ -373,10 +391,9 @@ fn sheet(p: &mut Painter, w: f32, v: &View) {
     if shown > 0.0 {
         p.fill(rect(bar_x, vy + 9.0, (bar_w * shown).max(8.0), 8.0), 4.0, col(VIOLET, 0.95));
     }
-    let step = bar_w / 20.0;
-    for i in 0..20 {
-        p.hit(rect(bar_x + i as f32 * step, vy, step, 26.0), Action::SetVolume(((i + 1) * 5) as u8));
-    }
+    // One target for the whole bar, a little wider than it so the ends are easy
+    // to hit; pressing and dragging are handled by the window (volume_at).
+    p.hit(rect(bar_x - VOLUME_INSET, vy, bar_w + 2.0 * VOLUME_INSET, 26.0), Action::SetVolume(level));
     p.text(&if muted { "Muted".to_string() } else { format!("{level}%") }, rect(w - pad - 40.0, vy, 40.0, 26.0), 12.0, 500, 1, white(0.85));
 
     // Levels.

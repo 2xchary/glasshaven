@@ -84,6 +84,8 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CalView {
     Upcoming,
+    /// One day picked on the month grid (a day number from calendar::days_from_civil).
+    Day(i64),
     Manage,
     Steps(Source),
 }
@@ -460,7 +462,7 @@ fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let t = d.now;
     let y0 = header(p, w, "Calendar", "");
     // Connecting and managing calendars get the whole card, so the steps always fit.
-    if d.cal_view != CalView::Upcoming {
+    if !matches!(d.cal_view, CalView::Upcoming | CalView::Day(_)) {
         calendar_lower(p, w, h, y0, d);
         return;
     }
@@ -475,14 +477,13 @@ fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
     let prev_n = days_in_month(if t.wMonth == 1 { t.wYear - 1 } else { t.wYear }, if t.wMonth == 1 { 12 } else { t.wMonth - 1 }) as i32;
     let rows = ((first_dow + n) as f32 / 7.0).ceil() as i32;
     let row_h = 28.0;
-    // Days this month with something on them get a small dot.
-    let mut marked: HashMap<i32, Source> = HashMap::new();
+    // Days with something on them get a small dot.
+    let month_start = cal::days_from_civil(t.wYear as i64, t.wMonth as i64, 1);
+    let mut marked: HashMap<i64, Source> = HashMap::new();
     for e in &d.cal.events {
-        let (ey, em, ed) = cal::civil_from_days(e.start.div_euclid(1440));
-        if ey == t.wYear as i64 && em == t.wMonth as i64 {
-            marked.entry(ed as i32).or_insert(e.source);
-        }
+        marked.entry(e.start.div_euclid(1440)).or_insert(e.source);
     }
+    let picked = if let CalView::Day(z) = d.cal_view { Some(z) } else { None };
     for i in 0..rows * 7 {
         let day = i - first_dow + 1;
         let (label, alpha) = if day < 1 {
@@ -500,10 +501,20 @@ fn calendar(p: &mut Painter, w: f32, h: f32, d: &mut HomeData) {
         } else {
             p.text(&label.to_string(), rect(cx, cy, cell, 24.0), 12.5, 400, 0, white(alpha));
         }
-        if (1..=n).contains(&day) && day != t.wDay as i32 {
-            if let Some(s) = marked.get(&day) {
-                p.dot(cx + cell / 2.0, cy + 23.0, 2.0, source_color(*s, 0.95));
+        // Days before this month aren't fetched, so only this month and the
+        // few days of next month shown here can be picked.
+        if day >= 1 {
+            let z = month_start + day as i64 - 1;
+            if day != t.wDay as i32 {
+                if let Some(s) = marked.get(&z) {
+                    p.dot(cx + cell / 2.0, cy + 23.0, 2.0, source_color(*s, if day > n { 0.5 } else { 0.95 }));
+                }
             }
+            if picked == Some(z) {
+                p.outline(rect(cx + cell / 2.0 - 13.0, cy - 1.0, 26.0, 26.0), 13.0, white(0.85), 1.5);
+            }
+            let next = if picked == Some(z) { CalView::Upcoming } else { CalView::Day(z) };
+            p.hit(rect(cx + 2.0, cy - 2.0, cell - 4.0, row_h - 2.0), Action::CalendarView(next));
         }
     }
     let y = grid_y + 22.0 + rows as f32 * row_h + 10.0;
@@ -550,6 +561,23 @@ fn when_label(e: &Event, now: &SYSTEMTIME) -> String {
         s = format!("{s} · {h12}:{mi:02} {}", if h < 12 { "AM" } else { "PM" });
     }
     s
+}
+
+/// "All day", "3:00 PM", "Due 11:59 PM": an event's time on a day already named.
+fn time_label(e: &Event) -> String {
+    let s = if e.all_day {
+        "All day".to_string()
+    } else {
+        let mins = e.start.rem_euclid(1440);
+        let (h, mi) = (mins / 60, mins % 60);
+        let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+        format!("{h12}:{mi:02} {}", if h < 12 { "AM" } else { "PM" })
+    };
+    match (e.source, e.all_day) {
+        (Source::Canvas, true) => "Due".to_string(),
+        (Source::Canvas, false) => format!("Due {s}"),
+        _ => s,
+    }
 }
 
 /// The part of the Calendar card under the month: Up next, the calendar list,
@@ -604,6 +632,45 @@ fn calendar_lower(p: &mut Painter, w: f32, h: f32, y: f32, d: &mut HomeData) {
                 let r = rect(PAD_X, h - PAD_Y - 16.0, inner, 16.0);
                 p.text("A calendar couldn't update · see Calendars", r, 11.5, 500, -1, c(ORANGE, 1.0));
                 p.hit(r, Action::CalendarView(CalView::Manage));
+            }
+        }
+        CalView::Day(z) => {
+            let (_, m, dd) = cal::civil_from_days(z);
+            let wd = cal::weekday(z) as usize;
+            let today = cal::minutes_of(&d.now).div_euclid(1440);
+            let title = match z - today {
+                0 => "TODAY".to_string(),
+                1 => "TOMORROW".to_string(),
+                _ => format!("{}, {} {}", &DAYS_LONG[wd][..3], &MONTHS_LONG[(m as usize + 11) % 12][..3], dd).to_uppercase(),
+            };
+            p.text(&title, rect(PAD_X, y, inner, 16.0), 11.5, 600, -1, white(0.9));
+            corner_link(p, w, y, "Up next", Action::CalendarView(CalView::Upcoming));
+            let mut ry = y + 24.0;
+            let bottom = h - PAD_Y;
+            let on_day: Vec<&Event> = d.cal.events.iter().filter(|e| e.start.div_euclid(1440) == z).collect();
+            for (k, e) in on_day.iter().enumerate() {
+                if ry + 38.0 > bottom {
+                    let more = on_day.len() - k;
+                    p.text(&format!("+{more} more"), rect(PAD_X + 16.0, ry, inner - 16.0, 18.0), 11.5, 500, -1, white(0.72));
+                    break;
+                }
+                p.dot(PAD_X + 4.0, ry + 10.0, 4.0, source_color(e.source, 1.0));
+                p.text(&e.title, rect(PAD_X + 16.0, ry, inner - 16.0, 20.0), 13.0, 500, -1, white(1.0));
+                p.text(&time_label(e), rect(PAD_X + 16.0, ry + 18.0, inner - 16.0, 16.0), 11.5, 400, -1, white(0.72));
+                if let Some(link) = &e.link {
+                    p.hit(rect(PAD_X - 6.0, ry - 2.0, inner + 12.0, 38.0), Action::Open(link.clone()));
+                }
+                ry += 40.0;
+            }
+            if on_day.is_empty() {
+                let msg = if !d.cal.loaded {
+                    "Getting your calendars…"
+                } else if d.cal_links.is_empty() {
+                    "No calendars connected"
+                } else {
+                    "Nothing on this day"
+                };
+                p.text(msg, rect(PAD_X, ry, inner, 18.0), 12.0, 400, -1, white(0.75));
             }
         }
         CalView::Manage => {

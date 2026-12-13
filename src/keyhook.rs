@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Tag on keys Homebase sends itself, so the hook lets them straight through.
 pub const MAGIC: usize = 0x484F_4D45; // "HOME"
 /// An unassigned key code, used to make Windows think Win was a shortcut.
-const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+pub const MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 /// Off while the real taskbar is back: then Win opens the real Start.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -66,6 +66,11 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
             let game = GAME.load(Ordering::SeqCst);
             let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
             let vk = VIRTUAL_KEY(k.vkCode as u16);
+            // Alt+Tab opens the wheel (see wheel.rs). 0x20 = LLKHF_ALTDOWN.
+            // Not over a game: there Alt+Tab stays with Windows.
+            if !game && crate::wheel::hook(vk, down, k.flags.0 & 0x20 != 0) {
+                return LRESULT(1);
+            }
             if vk == VK_LWIN || vk == VK_RWIN {
                 if down {
                     if !WIN_DOWN.swap(true, Ordering::SeqCst) {

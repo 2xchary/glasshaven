@@ -83,6 +83,24 @@ Win shortcuts (Win+E, Win+V, Win+Shift+S, ...) still go to Windows, and Ctrl+Esc
 - Power: Sleep turns the screen off (this laptop uses Modern Standby). Restart and Shut down need a second
   click within 4 seconds. Lock locks right away.
 
+## Ctrl+Tab wheel
+
+Ctrl+Tab opens a round glass wheel in the middle of the screen. Alt+Tab is left to Windows. (Since the wheel
+takes Ctrl+Tab everywhere, apps no longer get it: in browsers, use Ctrl+Page Down / Ctrl+Page Up to change tabs.)
+
+- The open apps go around the ring, most recent first, starting at the top and going clockwise
+  (up to 7 apps). A number badge shows when an app has several windows. The middle shows the app's name, a live
+  picture of its window and the window's title.
+- Hold Ctrl, then Tab / Shift+Tab (or the arrow keys) to move, or move the mouse toward a slice. Let go of Ctrl to
+  switch. Clicking a slice switches right away. Esc cancels.
+- A quick Ctrl+Tab (let go within about 0.1 s) switches straight to the previous app without showing the wheel.
+- The last slice, **All windows**, opens a list of every open window: click one to switch to it, ✕ closes it,
+  **Close all** closes everything (click it twice). Arrows move, Enter switches, Delete closes, Esc goes back.
+  Apps can still ask to save first.
+- In games, in old-taskbar mode, and while an app running as administrator is in front (Task Manager, for example),
+  Ctrl+Tab goes to the app as usual.
+- Code: `src/wheel.rs`. It runs on its own thread, so it opens instantly even while the cards are busy.
+
 ## Dock
 
 - Left: launcher button and a Search pill (both open the launcher). Middle: running apps. Right: the button
