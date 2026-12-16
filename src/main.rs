@@ -146,6 +146,8 @@ struct App {
     status: Status,
     peeking: bool,
     peek_return_to: HWND,
+    /// Win+B tries left before the ^ button gives up on opening the tray popup.
+    overflow_tries: u8,
     /// Whether quick settings is in front, and when it last went away.
     quick_settings_open: bool,
     quick_settings_closed_at: Option<std::time::Instant>,
@@ -311,6 +313,7 @@ fn run() -> Result<()> {
             status: Status::now(),
             peeking: false,
             peek_return_to: HWND::default(),
+            overflow_tries: 0,
             quick_settings_open: false,
             quick_settings_closed_at: None,
             shellhook_msg: RegisterWindowMessageW(w!("SHELLHOOK")),
@@ -1213,6 +1216,7 @@ impl App {
         // Win+B puts keyboard focus on the tray's first button, the "show hidden
         // icons" arrow; Enter (a moment later, once focus has landed) opens its popup.
         press_keys(&[VK_LWIN, VK_B]);
+        self.overflow_tries = 3;
         unsafe {
             SetTimer(self.controller(), TIMER_OPEN_OVERFLOW, 120, None);
         }
@@ -1511,6 +1515,13 @@ unsafe extern "system" fn on_console_close(_ctrl: u32) -> BOOL {
 fn press_keys(keys: &[VIRTUAL_KEY]) {
     // Marked as Homebase's own, so the Win key watcher ignores them.
     let mut seq: Vec<(VIRTUAL_KEY, bool)> = keys.iter().map(|&k| (k, false)).collect();
+    // With Win held, tap an unassigned key before letting go: if Windows misses
+    // the shortcut key (the hidden taskbar sometimes drops Win+B), it would
+    // otherwise take this as a lone Win press and open Start.
+    if keys.contains(&VK_LWIN) {
+        seq.push((keyhook::MASK_KEY, false));
+        seq.push((keyhook::MASK_KEY, true));
+    }
     seq.extend(keys.iter().rev().map(|&k| (k, true)));
     keyhook::send(&seq);
 }
@@ -1628,8 +1639,17 @@ fn handle(app: &mut App, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                         let _ = KillTimer(controller, TIMER_OPEN_OVERFLOW);
                         // Only press Enter if Win+B really focused the tray, so the
                         // key never lands in some other app.
-                        if app.peeking && taskbar::is_tray_window(GetForegroundWindow()) {
+                        if !app.peeking {
+                            // the ^ button was clicked again meanwhile
+                        } else if taskbar::is_tray_window(GetForegroundWindow()) {
                             press_keys(&[VK_RETURN]);
+                        } else if app.overflow_tries > 1 {
+                            // The hidden taskbar did not take Win+B in time (it often
+                            // misses the first one): ask again rather than needing a
+                            // second click.
+                            app.overflow_tries -= 1;
+                            press_keys(&[VK_LWIN, VK_B]);
+                            SetTimer(controller, TIMER_OPEN_OVERFLOW, 150, None);
                         }
                     },
                     TIMER_ISLAND_CLOSE => unsafe {
