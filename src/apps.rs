@@ -11,9 +11,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER,
     SW_MINIMIZE, SW_RESTORE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
+use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
 
 pub struct AppGroup {
+    /// The program's path, or for an installed web app (a PWA like Messages)
+    /// "shell:AppsFolder\<its app id>", so it gets its own icon and slot
+    /// instead of joining the browser's.
     pub exe: String,
     pub title: String,
     pub monitor: HMONITOR,
@@ -45,6 +51,7 @@ pub fn enumerate(order: &mut Vec<(String, isize)>) -> Vec<AppGroup> {
         if pid == own_pid {
             continue;
         }
+        let exe = web_app_of(hwnd, &exe).unwrap_or(exe);
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         match groups.iter_mut().find(|g| g.exe == exe && g.monitor == monitor) {
             Some(g) => g.windows.push(hwnd),
@@ -106,6 +113,53 @@ pub fn is_screenshot_overlay(hwnd: HWND) -> bool {
         name.as_str(),
         "snippingtool.exe" | "screenclippinghost.exe" | "screensketch.exe" | "sharex.exe" | "greenshot.exe" | "lightshot.exe" | "flameshot.exe"
     )
+}
+
+/// A browser window that is really an installed web app: "shell:AppsFolder\<id>".
+/// Browsers tag such windows with the app's own Windows app id, so the window
+/// can be told apart from ordinary browser windows (whose id is just "MSEdge",
+/// "Chrome" or "Chrome.UserData.Profile 1"). Chrome's ids hold "_crx_"; Edge
+/// registers each web app like a Store app, with an id ending in "!App".
+fn web_app_of(hwnd: HWND, exe: &str) -> Option<String> {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+    let browser = matches!(
+        name.as_str(),
+        "msedge.exe" | "chrome.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe" | "thorium.exe"
+    );
+    if !browser {
+        return None;
+    }
+    let id = app_id_of(hwnd)?;
+    (id.contains("_crx_") || id.contains('!')).then(|| format!("shell:AppsFolder\\{id}"))
+}
+
+/// The window's own app id (System.AppUserModel.ID), if it set one.
+fn app_id_of(hwnd: HWND) -> Option<String> {
+    const APP_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let id = store.GetValue(&APP_ID).ok()?.to_string();
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+/// The name Windows shows for an app given as "shell:AppsFolder\<id>"
+/// (for a web app: "Messages", "Chess"). Needs COM on the calling thread.
+pub fn shell_app_name(app: &str) -> Option<String> {
+    if !app.starts_with("shell:AppsFolder\\") {
+        return None;
+    }
+    let wide: Vec<u16> = app.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
+        let p = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty())
+    }
 }
 
 fn exe_of(hwnd: HWND) -> (String, u32) {

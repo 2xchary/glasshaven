@@ -902,7 +902,7 @@ impl Wheel {
         if let Some(n) = self.names.get(exe) {
             return n.clone();
         }
-        let n = file_description(exe).unwrap_or_else(|| {
+        let n = crate::apps::shell_app_name(exe).or_else(|| file_description(exe)).unwrap_or_else(|| {
             let stem =
                 std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let mut c = stem.chars();
